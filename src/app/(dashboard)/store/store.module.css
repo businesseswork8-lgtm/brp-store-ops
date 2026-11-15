@@ -133,16 +133,24 @@
 .select, .input {
   width: 100%;
   padding: 0.75rem 1rem;
-  background: rgba(0, 0, 0, 0.2);
-  border: 1px solid var(--border-color);
-  border-radius: var(--radius-sm);
-  color: var(--text-primary);
+  background: rgba(255, 255, 255, 0.08);
+  border: 1px solid rgba(255, 255, 255, 0.2);
+  border-radius: var(--border-radius-sm, 6px);
+  color: #ffffff !important;
+  color-scheme: dark;
+  font-size: 1rem;
+  font-weight: 500;
   font-family: inherit;
+}
+
+.input::placeholder {
+  color: #888899;
 }
 
 .select:focus, .input:focus {
   outline: none;
   border-color: var(--accent-primary);
+  background: rgba(255, 255, 255, 0.12);
 }
 
 /* Stock Entry Grid */
@@ -166,7 +174,7 @@
 
 .itemRow {
   display: grid;
-  grid-template-columns: 2fr 1fr 1fr;
+  grid-template-columns: minmax(160px, 1.3fr) minmax(260px, 1.6fr) minmax(140px, 1fr);
   align-items: center;
   gap: 1rem;
   padding: 1rem;
