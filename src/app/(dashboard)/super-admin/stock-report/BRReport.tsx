@@ -979,7 +979,7 @@ export function BRReport() {
               {(profile?.role === 'super_admin' || profile?.role === 'admin') && (() => {
                 const byCat: Record<string, number> = {};
                 let totalVal = 0;
-                for (const r of rows as (typeof rows[number] & { bulk_price?: number })[]) {
+                for (const r of periodRows as (typeof periodRows[number] & { bulk_price?: number })[]) {
                   const val = ((Number(r.closing) || 0) / FULL_BOX_GRAMS) * (Number(r.bulk_price) || 0);
                   totalVal += val;
                   const cat = r.range_name || 'Other';
