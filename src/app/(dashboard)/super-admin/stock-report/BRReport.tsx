@@ -292,7 +292,7 @@ export function BRReport() {
           supabase.rpc('br_daily_report', { p_store_id: store.id, p_date: date }),
           supabase.rpc('br_sales_lines', { p_store_id: store.id, p_from: date, p_to: date }),
           supabase.from('items')
-            .select('id, name, tasting_allowance_grams, item_categories!inner(brand_id, is_flavour, name, sort_order)')
+            .select('id, name, tasting_allowance_grams, item_categories!inner(brand_id, is_flavour, name, sort_order, bulk_price)')
             .eq('is_active', true)
             .eq('item_categories.brand_id', store.brand_id)
             .eq('item_categories.is_flavour', true)
@@ -390,13 +390,14 @@ export function BRReport() {
           }
         });
 
-        const invList: InventoryItem[] = ((flvRows || []) as unknown as { id: string; name: string; item_categories: { name: string; sort_order: number } }[])
+        const invList: InventoryItem[] = ((flvRows || []) as unknown as { id: string; name: string; item_categories: { name: string; sort_order: number; bulk_price?: number | null } }[])
           .map(f => {
             const c = latestByItem[f.id];
             return {
               item_id: f.id,
               name: f.name,
               range_name: f.item_categories?.name || 'Ice Cream',
+              bulk_price: Number(f.item_categories?.bulk_price) || 0,
               unopened_boxes: c?.unopened_boxes ?? 0,
               open_box_gross: c?.open_box_gross ?? 0,
               net_grams: c?.grams ?? 0,
@@ -647,6 +648,7 @@ export function BRReport() {
               item_id: f.id,
               name: f.name,
               range_name: f.item_categories?.name || 'Ice Cream',
+              bulk_price: Number(f.item_categories?.bulk_price) || 0,
               unopened_boxes: c?.unopened_boxes ?? 0,
               open_box_gross: c?.open_box_gross ?? 0,
               net_grams: c?.grams ?? 0,
@@ -1402,6 +1404,29 @@ export function BRReport() {
               <div className={styles.statLabel}>Flavours in Stock</div>
               <div className={styles.statValue}>{flavoursWithStock} / {inventory.length}</div>
             </div>
+            {(profile?.role === 'super_admin' || profile?.role === 'admin') && (() => {
+              const byCat: Record<string, number> = {};
+              let totalVal = 0;
+              for (const item of inventory as (typeof inventory[number] & { bulk_price?: number })[]) {
+                const val = ((Number(item.net_grams) || 0) / FULL_BOX_GRAMS) * (Number(item.bulk_price) || 0);
+                totalVal += val;
+                const cat = item.range_name || 'Other';
+                byCat[cat] = (byCat[cat] || 0) + val;
+              }
+              const breakdown = Object.entries(byCat)
+                .filter(([, v]) => v > 0)
+                .map(([k, v]) => `${k}: ${inr(Math.round(v))}`)
+                .join(' · ');
+              return (
+                <div className={styles.statCard} style={{ borderLeft: '4px solid var(--accent-primary, #6366f1)' }}>
+                  <div className={styles.statLabel}>💰 Total Stock Value</div>
+                  <div className={styles.statValue}>{inr(Math.round(totalVal))}</div>
+                  <div style={{ fontSize: '0.78rem', color: 'var(--text-secondary)', marginTop: '0.25rem' }}>
+                    {breakdown || 'No stock value'}
+                  </div>
+                </div>
+              );
+            })()}
           </div>
 
           <div style={{ marginBottom: '1rem', display: 'flex', gap: '1rem', alignItems: 'center', flexWrap: 'wrap' }}>
