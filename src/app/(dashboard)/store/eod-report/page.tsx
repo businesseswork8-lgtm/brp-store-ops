@@ -7,6 +7,7 @@ import { useActiveStore } from '@/lib/hooks/useActiveStore';
 import { istDate, addDays, displayDate, shortDate, formatDateTime, formatTime } from '@/lib/dates';
 import styles from '../store.module.css';
 import { isBRStore, toReportRows, BRReportRow, grams, signedGrams, repairLateNightBRCounts } from '@/lib/br';
+import { FULL_BOX_GRAMS } from '@/lib/icecream';
 
 export default function EODReportPage() {
   const { supabase, store: activeStore, stores, selectStore, profile, loading: storeLoading } = useActiveStore();
@@ -31,6 +32,7 @@ export default function EODReportPage() {
   const [stockNote, setStockNote] = useState<string | null>(null);
   const [stockError, setStockError] = useState<string | null>(null);
   const [brRows, setBrRows] = useState<BRReportRow[] | null>(null);
+  const [closingStockVal, setClosingStockVal] = useState<{ total: number; breakdown: string } | null>(null);
 
   // Support ?date=YYYY-MM-DD from All Stores links
   useEffect(() => {
@@ -80,8 +82,33 @@ export default function EODReportPage() {
     if (isBR) {
       const { data: br, error: brErr } = await supabase.rpc('br_daily_report', { p_store_id: storeId, p_date: selectedDate });
       setBrRows(brErr ? [] : toReportRows(br));
+      const { data: closingRows } = await supabase
+        .from('br_flavour_counts')
+        .select('grams, items!inner(item_categories!inner(name, bulk_price))')
+        .eq('store_id', storeId)
+        .eq('count_date', selectedDate)
+        .eq('session', 'closing');
+      if (closingRows && closingRows.length > 0) {
+        const byCat: Record<string, number> = {};
+        let total = 0;
+        for (const r of closingRows as unknown as { grams: number; items: { item_categories: { name: string; bulk_price: number | null } } }[]) {
+          const price = Number(r.items?.item_categories?.bulk_price) || 0;
+          const val = ((Number(r.grams) || 0) / FULL_BOX_GRAMS) * price;
+          total += val;
+          const cat = r.items?.item_categories?.name || 'Other';
+          byCat[cat] = (byCat[cat] || 0) + val;
+        }
+        const breakdown = Object.entries(byCat)
+          .filter(([, v]) => v > 0)
+          .map(([k, v]) => `${k}: ₹${Math.round(v).toLocaleString('en-IN')}`)
+          .join(' · ');
+        setClosingStockVal({ total: Math.round(total), breakdown });
+      } else {
+        setClosingStockVal(null);
+      }
     } else {
       setBrRows(null);
+      setClosingStockVal(null);
     }
 
     setPosSales(salesData && salesData.has_summary !== false ? salesData : null);
@@ -361,6 +388,20 @@ export default function EODReportPage() {
           </button>
         </div>
       </div>
+
+      {!loading && isBR && isAdminUser && (
+        <div className={styles.card} style={{ marginBottom: '1.25rem', borderLeft: '4px solid var(--accent-primary, #6366f1)' }}>
+          <div style={{ fontSize: '0.82rem', color: 'var(--text-secondary)', fontWeight: 600 }}>
+            💰 Closing Stock Value ({shortDate(selectedDate)})
+          </div>
+          <div style={{ fontSize: '1.5rem', fontWeight: 700, marginTop: '0.2rem' }}>
+            {closingStockVal ? `₹${closingStockVal.total.toLocaleString('en-IN')}` : '₹0'}
+          </div>
+          <div style={{ fontSize: '0.8rem', color: 'var(--text-secondary)', marginTop: '0.25rem' }}>
+            {closingStockVal?.breakdown || 'No closing stock entry for this date'}
+          </div>
+        </div>
+      )}
 
       {loading ? (
         <div className={styles.card} style={{ textAlign: 'center', padding: '3rem' }}>
