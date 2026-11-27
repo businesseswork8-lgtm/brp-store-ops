@@ -437,7 +437,7 @@ export function BRReport() {
             .lte('entry_date', activeTo)
             .limit(2000),
           supabase.from('items')
-            .select('id, name, code, tasting_allowance_grams, item_categories!inner(brand_id, is_flavour, name, sort_order)')
+            .select('id, name, code, tasting_allowance_grams, item_categories!inner(brand_id, is_flavour, name, sort_order, bulk_price)')
             .eq('is_active', true)
             .eq('item_categories.brand_id', store.brand_id)
             .eq('item_categories.is_flavour', true)
@@ -483,7 +483,7 @@ export function BRReport() {
           code: string | null;
           tasting_allowance_grams?: number;
           allowance_percent?: number;
-          item_categories: { name: string; sort_order: number };
+          item_categories: { name: string; sort_order: number; bulk_price?: number | null };
         };
 
         const flvItems = (flvRows || []) as unknown as FlvItem[];
@@ -583,6 +583,7 @@ export function BRReport() {
             code: f.code,
             flavour: f.name,
             range_name: f.item_categories?.name || 'Ice Cream',
+            bulk_price: Number(f.item_categories?.bulk_price) || 0,
             is_gelato: /gelato/i.test(f.item_categories?.name || ''),
             opening: startGrams,
             opening_date: startC?.count_date ?? null,
@@ -972,6 +973,32 @@ export function BRReport() {
                       : `All flavours within allowance (${grams(totalAllowanceGrams1d)})`}
                 </div>
               </div>
+
+              {(profile?.role === 'super_admin' || profile?.role === 'admin') && (() => {
+                const byCat: Record<string, number> = {};
+                let totalVal = 0;
+                for (const r of rows as (typeof rows[number] & { bulk_price?: number })[]) {
+                  const val = ((Number(r.closing) || 0) / FULL_BOX_GRAMS) * (Number(r.bulk_price) || 0);
+                  totalVal += val;
+                  const cat = r.range_name || 'Other';
+                  byCat[cat] = (byCat[cat] || 0) + val;
+                }
+                const breakdown = Object.entries(byCat)
+                  .filter(([, v]) => v > 0)
+                  .map(([k, v]) => `${k}: ${inr(Math.round(v))}`)
+                  .join(' · ');
+                return (
+                  <div className={styles.statCard} style={{ borderLeft: '4px solid var(--accent-primary, #6366f1)' }}>
+                    <div className={styles.statLabel}>💰 Closing Stock Value ({shortDate(date)})</div>
+                    <div className={styles.statValue} style={{ fontSize: '1.35rem' }}>
+                      {inr(Math.round(totalVal))}
+                    </div>
+                    <div style={{ fontSize: '0.78rem', color: 'var(--text-secondary)', marginTop: '0.25rem' }}>
+                      {breakdown || 'No closing stock value'}
+                    </div>
+                  </div>
+                );
+              })()}
             </div>
           ) : (
             <div className={styles.statGrid} style={{ marginBottom: '1.25rem' }}>

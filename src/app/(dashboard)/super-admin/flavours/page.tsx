@@ -5,7 +5,7 @@ import { createClient } from '@/lib/supabase/client';
 import styles from './flavours.module.css';
 import { BRSettings } from './BRSettings';
 
-type Tier = { id: string; name: string; sort_order: number };
+type Tier = { id: string; name: string; sort_order: number; bulk_price: number };
 type Flavour = {
   id: string;
   code: string | null;
@@ -40,6 +40,8 @@ export default function FlavoursPage({ initialTab }: { initialTab?: Tab }) {
   const [tiers, setTiers] = useState<Tier[]>([]);
   const [flavours, setFlavours] = useState<Flavour[]>([]);
   const [canEdit, setCanEdit] = useState(false);
+  const [isSuperAdmin, setIsSuperAdmin] = useState(false);
+  const [priceEdits, setPriceEdits] = useState<Record<string, string>>({});
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [search, setSearch] = useState('');
@@ -61,7 +63,7 @@ export default function FlavoursPage({ initialTab }: { initialTab?: Tab }) {
     const { data: { user } } = await supabase.auth.getUser();
     const [{ data: prof }, { data: tierRows }] = await Promise.all([
       supabase.from('profiles').select('role, can_edit').eq('id', user?.id || '').single(),
-      supabase.from('item_categories').select('id, name, sort_order')
+      supabase.from('item_categories').select('id, name, sort_order, bulk_price')
         .eq('brand_id', BR_BRAND_ID).eq('is_flavour', true).order('sort_order'),
     ]);
     const tierList = (tierRows || []) as Tier[];
@@ -73,7 +75,8 @@ export default function FlavoursPage({ initialTab }: { initialTab?: Tab }) {
       : { data: [] };
 
     setCanEdit(prof?.role === 'super_admin' || (prof?.role === 'admin' && Boolean(prof?.can_edit)));
-    setTiers(tierList);
+    setIsSuperAdmin(prof?.role === 'super_admin');
+    setTiers(tierList.map(t => ({ ...t, bulk_price: Number(t.bulk_price || 0) })));
     setFlavours((flavourRows || []) as Flavour[]);
     setForm(f => ({ ...f, category_id: f.category_id || tierList[0]?.id || '' }));
     setLoading(false);
@@ -215,9 +218,61 @@ export default function FlavoursPage({ initialTab }: { initialTab?: Tab }) {
       </div>
 
       {tab === 'sizes' && (
-        <BRSettings part="sizes" canEdit={canEdit} onChanged={load}
-          currentTares={flavours.filter(f => f.is_active).map(f => Number(f.tare_grams))}
-          flavours={flavours.filter(f => f.is_active).map(f => ({ id: f.id, name: f.name }))} />
+        <>
+          <BRSettings part="sizes" canEdit={canEdit} onChanged={load}
+            currentTares={flavours.filter(f => f.is_active).map(f => Number(f.tare_grams))}
+            flavours={flavours.filter(f => f.is_active).map(f => ({ id: f.id, name: f.name }))} />
+          <div className={styles.card}>
+            <h2 className={styles.tierTitle}>
+              Category Bulk Prices <span className={styles.count}>Full bulk price (₹) · Super Admin only</span>
+            </h2>
+            <p className={styles.subtitle} style={{ marginTop: 0 }}>
+              Used to calculate daily closing stock value (full bulks + proportional open bulk weight).
+            </p>
+            <div className={styles.formGrid}>
+              {tiers.map(t => (
+                <label key={t.id} className={styles.field}>
+                  {t.name}
+                  {isSuperAdmin ? (
+                    <input
+                      type="number"
+                      min="0"
+                      step="1"
+                      value={priceEdits[t.id] ?? String(t.bulk_price ?? 0)}
+                      onChange={e => setPriceEdits(prev => ({ ...prev, [t.id]: e.target.value }))}
+                    />
+                  ) : (
+                    <span style={{ padding: '0.45rem 0', fontWeight: 600 }}>₹{Number(t.bulk_price ?? 0).toLocaleString('en-IN')}</span>
+                  )}
+                </label>
+              ))}
+            </div>
+            {isSuperAdmin && Object.keys(priceEdits).length > 0 && (
+              <div style={{ marginTop: '0.75rem' }}>
+                <button
+                  className={styles.primary}
+                  disabled={saving}
+                  onClick={async () => {
+                    setSaving(true);
+                    let errMsg: string | null = null;
+                    for (const [id, val] of Object.entries(priceEdits)) {
+                      const numVal = Math.max(0, Number(val) || 0);
+                      const { error } = await supabase.from('item_categories').update({ bulk_price: numVal }).eq('id', id);
+                      if (error) { errMsg = error.message; break; }
+                    }
+                    setSaving(false);
+                    if (errMsg) { notify(errMsg, false); return; }
+                    setPriceEdits({});
+                    notify('Category bulk prices saved');
+                    load();
+                  }}
+                >
+                  Save bulk prices
+                </button>
+              </div>
+            )}
+          </div>
+        </>
       )}
 
       {tab === 'flavours' && <>
