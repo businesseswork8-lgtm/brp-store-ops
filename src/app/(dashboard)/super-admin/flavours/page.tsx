@@ -192,7 +192,7 @@ export default function FlavoursPage({ initialTab }: { initialTab?: Tab }) {
 
   const term = search.trim().toLowerCase();
   const visible = flavours.filter(f =>
-    (showRemoved || f.is_active) && (!term || f.name.toLowerCase().includes(term) || (f.code || '').toLowerCase().includes(term)));
+    (showRemoved ? !f.is_active : f.is_active) && (!term || f.name.toLowerCase().includes(term) || (f.code || '').toLowerCase().includes(term)));
   const activeCount = flavours.filter(f => f.is_active).length;
 
   return (
