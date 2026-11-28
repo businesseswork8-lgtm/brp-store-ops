@@ -665,7 +665,7 @@ export function BRReport() {
                 : Math.round(60 + Math.min(20, (numDays - 15) * 1.33));
           const allowance = Math.max(baseFloor, salesAllow);
           const netShortage = (gap ?? 0) - allowance;
-          const isOver = isCounted && netShortage >= 50;
+          const isOver = isCounted && netShortage > 0;
           const shortageGrams = isOver ? netShortage : 0;
 
           const hasAnyActivity = (startGrams !== null && startGrams > 0) || (endGrams !== null && endGrams > 0) || receivedGrams > 0 || soldGrams > 0 || wastedGrams > 0;
@@ -784,7 +784,7 @@ export function BRReport() {
     const gap = r.gap ?? 0;
     const isCounted = r.opening !== null && r.closing !== null;
     const netShortage = gap - allow;
-    const isOver = isCounted && netShortage >= 50;
+    const isOver = isCounted && netShortage > 0;
     const shortageGrams = isOver ? netShortage : 0;
     return {
       ...r,
