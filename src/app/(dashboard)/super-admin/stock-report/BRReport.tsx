@@ -204,6 +204,108 @@ export function BRReport() {
   } | null>(null);
   const [savingEdit, setSavingEdit] = useState(false);
 
+  type SalesLineDetail = {
+    sales_key: string;
+    item_name: string;
+    variant: string;
+    quantity: number;
+    size_name: string | null;
+    grams_each: number;
+    grams: number;
+  };
+  const [salesLinesByItem, setSalesLinesByItem] = useState<Record<string, SalesLineDetail[]>>({});
+  const [expandedSold, setExpandedSold] = useState<Record<string, boolean>>({});
+
+  const toggleSoldExpand = (key: string) => {
+    setExpandedSold(prev => ({ ...prev, [key]: !prev[key] }));
+  };
+
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const groupSalesLinesByItem = (linesData: any[] | null | undefined): Record<string, SalesLineDetail[]> => {
+    const map: Record<string, SalesLineDetail[]> = {};
+    (linesData || []).forEach(l => {
+      if (!l.item_id) return;
+      if (!map[l.item_id]) map[l.item_id] = [];
+      map[l.item_id].push({
+        sales_key: String(l.sales_key || `${l.item_name}-${l.variant || ''}`),
+        item_name: String(l.item_name || ''),
+        variant: String(l.variant || ''),
+        quantity: Number(l.quantity) || 0,
+        size_name: l.size_name ? String(l.size_name) : null,
+        grams_each: Number(l.grams_each) || 0,
+        grams: Number(l.grams) || 0,
+      });
+    });
+    Object.values(map).forEach(arr => arr.sort((a, b) => b.grams - a.grams || b.quantity - a.quantity));
+    return map;
+  };
+
+  const renderSoldCell = (itemId: string, soldGrams: number, expandKey: string) => {
+    const details = salesLinesByItem[itemId] || [];
+    if (details.length === 0) return grams(soldGrams);
+    const isOpen = Boolean(expandedSold[expandKey]);
+    return (
+      <button
+        type="button"
+        onClick={() => toggleSoldExpand(expandKey)}
+        title="Click to see POS items sold for this flavour"
+        style={{
+          background: isOpen ? 'rgba(255,255,255,0.08)' : 'transparent',
+          border: '1px solid rgba(255,255,255,0.14)',
+          borderRadius: 6,
+          padding: '2px 7px',
+          color: 'inherit',
+          cursor: 'pointer',
+          font: 'inherit',
+          display: 'inline-flex',
+          alignItems: 'center',
+          gap: 5,
+        }}
+      >
+        <span style={{ fontSize: '0.7rem', opacity: 0.75 }}>{isOpen ? '▾' : '▸'}</span>
+        <span>{grams(soldGrams)}</span>
+      </button>
+    );
+  };
+
+  const renderSoldBreakdownRow = (itemId: string, expandKey: string, colSpan: number) => {
+    if (!expandedSold[expandKey]) return null;
+    const details = salesLinesByItem[itemId] || [];
+    if (details.length === 0) return null;
+    return (
+      <tr key={`${expandKey}-breakdown`} style={{ background: 'rgba(255,255,255,0.025)' }}>
+        <td colSpan={colSpan} style={{ padding: '0.6rem 1rem 0.75rem 1.75rem', borderTop: 'none' }}>
+          <div style={{ fontSize: '0.75rem', fontWeight: 600, color: 'var(--text-secondary)', marginBottom: '0.35rem' }}>
+            POS Items Sold ({details.length} {details.length === 1 ? 'option' : 'options'})
+          </div>
+          <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.45rem' }}>
+            {details.map((d, idx) => (
+              <div
+                key={`${d.sales_key}-${idx}`}
+                style={{
+                  display: 'inline-flex',
+                  alignItems: 'center',
+                  gap: '0.5rem',
+                  padding: '0.3rem 0.6rem',
+                  borderRadius: 6,
+                  background: 'rgba(255,255,255,0.05)',
+                  border: '1px solid rgba(255,255,255,0.1)',
+                  fontSize: '0.78rem',
+                }}
+              >
+                <span style={{ fontWeight: 500 }}>
+                  {d.item_name}{d.variant ? ` (${d.variant})` : ''}
+                </span>
+                <span style={{ color: 'var(--text-secondary)', fontWeight: 600 }}>× {d.quantity}</span>
+                <span style={{ color: 'var(--text-secondary)', fontSize: '0.72rem' }}>({grams(d.grams)})</span>
+              </div>
+            ))}
+          </div>
+        </td>
+      </tr>
+    );
+  };
+
   // Read ?date=YYYY-MM-DD if navigated from All Stores
   useEffect(() => {
     if (typeof window !== 'undefined') {
@@ -324,6 +426,7 @@ export function BRReport() {
         setError(e ? e.message : null);
         setRows(e ? [] : toReportRows(reportData));
         setUnmatched(((lines || []) as { matched_by: string }[]).filter(l => l.matched_by === 'none' || l.matched_by === 'no_flavour').length);
+        setSalesLinesByItem(groupSalesLinesByItem(lines));
 
         const countsMap: Record<string, Record<'opening' | 'closing', { unopened_boxes: number; open_box_gross: number }>> = {};
         let openCount = 0;
@@ -470,6 +573,7 @@ export function BRReport() {
 
         const salesLinesList = (lines || []) as unknown as Array<{ item_id: string | null; grams: number; matched_by: string }>;
         setUnmatched(salesLinesList.filter(l => l.matched_by === 'none' || l.matched_by === 'no_flavour').length);
+        setSalesLinesByItem(groupSalesLinesByItem(lines));
 
         const numDays = Math.max(1, Math.round((new Date(effectiveSalesTo + 'T00:00:00Z').getTime() - new Date(effectiveSalesFrom + 'T00:00:00Z').getTime()) / 86400000) + 1);
 
@@ -1060,13 +1164,14 @@ export function BRReport() {
                   </thead>
                   <tbody>
                     {(period === '1d' ? over1d : overPeriod).sort((a, b) => b.shortageGrams - a.shortageGrams).map(r => (
-                      <tr key={r.item_id} style={{ background: 'rgba(255,23,68,0.05)' }}>
+                      <React.Fragment key={r.item_id}>
+                      <tr style={{ background: 'rgba(255,23,68,0.05)' }}>
                         <td className={styles.stickyCol} style={{ fontWeight: 600 }}>
                           {r.flavour}
                           <div style={{ fontSize: '0.72rem', color: 'var(--text-secondary)' }}>{r.range_name}</div>
                         </td>
                         <td className={styles.alignRight}>{grams(r.used)}</td>
-                        <td className={styles.alignRight}>{grams(r.sold)}</td>
+                        <td className={styles.alignRight}>{renderSoldCell(r.item_id, r.sold, `over-${r.item_id}`)}</td>
                         <td className={styles.alignRight}>
                           <div style={{ fontWeight: 600 }}>{grams('calculatedAllowance' in r ? r.calculatedAllowance : r.allowance)}</div>
                           <div style={{ fontSize: '0.7rem', color: 'var(--text-secondary)' }}>
@@ -1086,6 +1191,8 @@ export function BRReport() {
                           <span className={styles.badgeDanger}>⚠ OVER LIMIT</span>
                         </td>
                       </tr>
+                      {renderSoldBreakdownRow(r.item_id, `over-${r.item_id}`, 8)}
+                      </React.Fragment>
                     ))}
                   </tbody>
                 </table>
@@ -1168,7 +1275,8 @@ export function BRReport() {
                     const st = BR_STATUS[r.computedStatus] || { label: r.computedStatus, cls: 'badgeDefault', help: '' };
                     const isOver = r.computedStatus === 'OVER';
                     return (
-                      <tr key={r.item_id} className={isOver ? styles.tableRowOver : undefined}>
+                      <React.Fragment key={r.item_id}>
+                      <tr className={isOver ? styles.tableRowOver : undefined}>
                         <td className={styles.stickyCol} style={{ fontWeight: 600 }}>
                           {r.flavour}
                           <div style={{ fontSize: '0.72rem', color: 'var(--text-secondary)' }}>{r.range_name}</div>
@@ -1199,7 +1307,7 @@ export function BRReport() {
                           </div>
                         </td>
                         <td className={styles.alignRight}>{r.used !== null ? grams(r.used) : '—'}</td>
-                        <td className={styles.alignRight}>{grams(r.sold)}</td>
+                        <td className={styles.alignRight}>{renderSoldCell(r.item_id, r.sold, `main-${r.item_id}`)}</td>
                         <td className={styles.alignRight}>{r.wasted ? grams(r.wasted) : '—'}</td>
                         <td className={styles.alignRight} style={{ fontWeight: 600, color: isOver ? 'var(--danger)' : undefined }}>
                           {signedGrams(r.gap)}
@@ -1219,6 +1327,8 @@ export function BRReport() {
                           <span className={styles[st.cls]} title={st.help}>{st.label}</span>
                         </td>
                       </tr>
+                      {renderSoldBreakdownRow(r.item_id, `main-${r.item_id}`, 11)}
+                      </React.Fragment>
                     );
                   })}
                 </tbody>
@@ -1247,7 +1357,8 @@ export function BRReport() {
                     const st = BR_STATUS[r.status] || { label: r.status, cls: 'badgeDefault', help: '' };
                     const isOver = r.status === 'OVER';
                     return (
-                      <tr key={r.item_id} className={isOver ? styles.tableRowOver : undefined}>
+                      <React.Fragment key={r.item_id}>
+                      <tr className={isOver ? styles.tableRowOver : undefined}>
                         <td className={styles.stickyCol} style={{ fontWeight: 600 }}>
                           {r.flavour}
                           <div style={{ fontSize: '0.72rem', color: 'var(--text-secondary)' }}>{r.range_name}</div>
@@ -1353,6 +1464,8 @@ export function BRReport() {
                           <span className={styles[st.cls]} title={st.help}>{st.label}</span>
                         </td>
                       </tr>
+                      {renderSoldBreakdownRow(r.item_id, `main-${r.item_id}`, 11)}
+                      </React.Fragment>
                     );
                   })}
                 </tbody>
