@@ -138,6 +138,17 @@ export default function UserAndStaffManagementPage() {
     else alert('Could not update staff member: ' + error.message);
   }
 
+  async function handleDeleteStaff(staff: StaffMember) {
+    if (!confirm(`Delete "${staff.name}"? This cannot be undone.`)) return;
+    const { error } = await supabase
+      .from('staff_members')
+      .delete()
+      .eq('id', staff.id);
+
+    if (!error) fetchData();
+    else alert('Could not delete staff member: ' + error.message);
+  }
+
   async function handleSaveStaffEdit(staffId: string) {
     const { error } = await supabase
       .from('staff_members')
@@ -463,6 +474,13 @@ export default function UserAndStaffManagementPage() {
                               </button>
                               <button className={styles.btnSecondary} onClick={() => handleToggleStaffActive(staff)}>
                                 {staff.is_active ? 'Deactivate' : 'Activate'}
+                              </button>
+                              <button
+                                className={styles.btnSecondary}
+                                style={{ color: '#dc2626', borderColor: '#fecaca' }}
+                                onClick={() => handleDeleteStaff(staff)}
+                              >
+                                Delete
                               </button>
                             </div>
                           )}
