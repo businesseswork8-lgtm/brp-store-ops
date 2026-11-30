@@ -99,6 +99,8 @@ export default function FlavoursPage({ initialTab }: { initialTab?: Tab }) {
       notify('This flavour already exists — use "Bring back" if it was removed', false);
       return;
     }
+    const selectedCat = tiers.find(c => c.id === form.category_id);
+    const isRollCake = selectedCat?.name.toLowerCase().includes('roll cake') ?? false;
     setSaving(true);
     const { error } = await supabase.from('items').insert({
       category_id: form.category_id,
@@ -107,12 +109,12 @@ export default function FlavoursPage({ initialTab }: { initialTab?: Tab }) {
       sub_category: form.sub_category,
       is_new: form.is_new,
       uom: 'grams',
-      purchase_unit_name: 'Tub',
+      purchase_unit_name: isRollCake ? 'Box' : 'Tub',
       purchase_unit_qty: 1,
       is_daily_tracked: true,
       is_active: true,
-      tare_grams: EMPTY_BOX_GRAMS,
-      full_box_grams: FULL_BOX_GRAMS,
+      tare_grams: isRollCake ? 310 : EMPTY_BOX_GRAMS,
+      full_box_grams: isRollCake ? 900 : FULL_BOX_GRAMS,
     });
     setSaving(false);
     if (error) { notify('Could not add: ' + error.message, false); return; }
