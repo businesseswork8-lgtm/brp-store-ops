@@ -654,6 +654,7 @@ export function BRReport() {
           const expected = startGrams !== null ? startGrams + receivedGrams - soldGrams - wastedGrams : null;
           const gap = used !== null ? used - soldGrams - wastedGrams : null;
 
+          const isRollCake = /roll cake/i.test(f.item_categories?.name || '') || /roll cake/i.test(f.name);
           const p = Number(f.allowance_percent ?? f.tasting_allowance_grams ?? 0);
           const effectivePct = p > 0 ? p : 5;
           const salesAllow = Math.round(soldGrams * (effectivePct / 100));
@@ -666,7 +667,8 @@ export function BRReport() {
               : numDays <= 15
                 ? Math.round(40 + ((numDays - 7) * (20 / 8)))
                 : Math.round(60 + Math.min(20, (numDays - 15) * 1.33));
-          const allowance = Math.max(baseFloor, salesAllow);
+          // Roll cake has no tasting: 10g allowance only if there are sales, 0g if no sales
+          const allowance = isRollCake ? (soldGrams > 0 ? 10 : 0) : Math.max(baseFloor, salesAllow);
           const netShortage = (gap ?? 0) - allowance;
           const isOver = isCounted && netShortage > 0;
           const shortageGrams = isOver ? netShortage : 0;
