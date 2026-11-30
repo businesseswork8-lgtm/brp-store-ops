@@ -347,8 +347,11 @@ export function BRReport() {
       const { data: { user } } = await supabase.auth.getUser();
       const unopened = Number(editModal.unopened_boxes) || 0;
       const gross = Number(editModal.open_box_gross) || 0;
-      const openNet = gross > 0 ? Math.max(0, gross - EMPTY_BOX_GRAMS) : 0;
-      const computedGrams = unopened * FULL_BOX_GRAMS + openNet;
+      const isRollCake = editModal.flavour.toLowerCase().includes('roll cake');
+      const tareGrams = isRollCake ? 310 : EMPTY_BOX_GRAMS;
+      const fullBoxGrams = isRollCake ? 900 : FULL_BOX_GRAMS;
+      const openNet = gross > 0 ? Math.max(0, gross - tareGrams) : 0;
+      const computedGrams = unopened * fullBoxGrams + openNet;
 
       const { error } = await supabase.from('br_flavour_counts').upsert({
         store_id: store.id,
@@ -1601,7 +1604,7 @@ export function BRReport() {
             <div style={{ display: 'flex', flexDirection: 'column', gap: '1rem', marginBottom: '1.25rem' }}>
               <div>
                 <label style={{ display: 'block', fontSize: '0.85rem', fontWeight: 600, marginBottom: '0.3rem' }}>
-                  Unopened Sealed Boxes (2,250 g each):
+                  Unopened Sealed Boxes ({editModal.flavour.toLowerCase().includes('roll cake') ? '900 g' : '2,250 g'} each):
                 </label>
                 <input
                   type="number"
@@ -1631,7 +1634,7 @@ export function BRReport() {
                   onKeyDown={e => { if (e.key === 'ArrowUp' || e.key === 'ArrowDown') e.preventDefault(); }}
                 />
                 <span style={{ fontSize: '0.75rem', color: 'var(--text-secondary)', marginTop: '0.25rem', display: 'block' }}>
-                  Empty box tare of {EMPTY_BOX_GRAMS} g is deducted automatically.
+                  Empty {editModal.flavour.toLowerCase().includes('roll cake') ? 'tray tare of 310 g' : `box tare of ${EMPTY_BOX_GRAMS} g`} is deducted automatically.
                 </span>
               </div>
             </div>
