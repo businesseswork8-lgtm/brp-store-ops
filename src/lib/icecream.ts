@@ -31,6 +31,10 @@ export const boxEntryEmpty = (e: BoxEntry) => e.unopened.trim() === '' && e.open
  */
 export function boxNet(item: BoxItem, e: BoxEntry): { grams: number | null; grossGrams?: number; error: string | null } {
   if (boxEntryEmpty(e)) return { grams: null, error: null };
+  const tareGrams = Number(item.tare_grams) > 0 ? Number(item.tare_grams) : EMPTY_BOX_GRAMS;
+  const fullBoxGrams = Number(item.full_box_grams) > 0 ? Number(item.full_box_grams) : FULL_BOX_GRAMS;
+  const maxGrossGrams = Math.max(MAX_OPEN_BOX_GROSS_GRAMS, fullBoxGrams + tareGrams + 250);
+
   const unopened = e.unopened.trim() === '' ? 0 : Number(e.unopened);
   let gross = e.openGross.trim() === '' ? 0 : Number(e.openGross);
   if (!Number.isInteger(unopened) || unopened < 0) return { grams: null, error: `${item.name}: packed boxes must be a whole number` };
@@ -45,15 +49,15 @@ export function boxNet(item: BoxItem, e: BoxEntry): { grams: number | null; gros
     gross = Math.round(gross);
   }
 
-  if (gross > 0 && gross < EMPTY_BOX_GRAMS) {
-    return { grams: null, error: `${item.name}: open box weighs less than an empty box (${EMPTY_BOX_GRAMS} g). Enter in grams (e.g. 1450) or kg (e.g. 1.45)` };
+  if (gross > 0 && gross < tareGrams) {
+    return { grams: null, error: `${item.name}: open weight (${gross} g) is less than empty container/tray (${tareGrams} g). Enter in grams (e.g. 1450) or kg (e.g. 1.45)` };
   }
-  // Allow factory overspill capped at 2500g gross (2250g nominal + 130g tare + 120g max overspill)
-  if (gross > MAX_OPEN_BOX_GROSS_GRAMS) {
-    return { grams: null, error: `${item.name}: open box weight (${gross} g) exceeds maximum allowed (max ${MAX_OPEN_BOX_GROSS_GRAMS} g)` };
+  // Allow factory overspill capped at maxGrossGrams
+  if (gross > maxGrossGrams) {
+    return { grams: null, error: `${item.name}: open weight (${gross} g) exceeds maximum allowed (max ${maxGrossGrams} g)` };
   }
-  const openNet = gross > 0 ? gross - EMPTY_BOX_GRAMS : 0;
-  return { grams: unopened * FULL_BOX_GRAMS + openNet, grossGrams: gross, error: null };
+  const openNet = gross > 0 ? gross - tareGrams : 0;
+  return { grams: unopened * fullBoxGrams + openNet, grossGrams: gross, error: null };
 }
 
 /** Rebuild the inputs from a saved row. Old rows (before boxes) can't be split, so they come back blank. */

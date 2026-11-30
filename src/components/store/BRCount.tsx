@@ -353,9 +353,9 @@ export function BRCount() {
       </div>
 
       <p className={styles.statusText} style={{ marginBottom: '1rem' }}>
-        For each flavour: <strong>Box 1</strong> = how many <strong>packed (sealed) boxes</strong>. <strong>Box 2</strong> = put the <strong>open box</strong> on the scale and type
-        exactly what it shows — <strong>with the box</strong>. The app takes off the {EMPTY_BOX_GRAMS} g box by itself (1 packed box = {FULL_BOX_GRAMS} g).
-        No open box? Leave Box 2 blank. Nothing at all? Enter 0.
+        For each flavour: <strong>Box 1</strong> = how many <strong>packed (sealed) boxes</strong>. <strong>Box 2</strong> = put the <strong>open box / tray</strong> on the scale and type
+        exactly what it shows — <strong>with the box or tray</strong>. The app auto-subtracts {EMPTY_BOX_GRAMS} g for ice cream boxes (1 packed = {FULL_BOX_GRAMS} g) and 310 g for roll cake trays (1 packed = 900 g).
+        No open box/tray? Leave Box 2 blank. Nothing at all? Enter 0.
       </p>
 
       <div className={styles.controls} style={{ display: 'flex', gap: '0.75rem', flexWrap: 'wrap' }}>
