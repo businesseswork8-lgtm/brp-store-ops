@@ -11,10 +11,18 @@ import * as XLSX from 'xlsx'
 
 export type ReportKind = 'summary' | 'items'
 
+export interface DiscountBreakdown {
+  voucher: number
+  zomato: number
+  swiggy: number
+  other: number
+}
+
 export interface SalesSummary {
   gross_sales: number
   net_sales: number
   total_discount: number
+  discount_breakdown: DiscountBreakdown
   total_tax: number
   service_charges: number
   total_orders: number
@@ -55,7 +63,9 @@ export interface ParsedPOSReport {
 }
 
 const emptySummary = (): SalesSummary => ({
-  gross_sales: 0, net_sales: 0, total_discount: 0, total_tax: 0, service_charges: 0, total_orders: 0,
+  gross_sales: 0, net_sales: 0, total_discount: 0,
+  discount_breakdown: { voucher: 0, zomato: 0, swiggy: 0, other: 0 },
+  total_tax: 0, service_charges: 0, total_orders: 0,
   cash_amount: 0, upi_amount: 0, card_amount: 0, swiggy_amount: 0, zomato_amount: 0, other_online_amount: 0,
   dine_in_amount: 0, takeaway_amount: 0,
 })
@@ -215,6 +225,7 @@ export function parseRistaPOSFile(fileContent: string | ArrayBuffer, fileName = 
 
     if (indent === 0) {
       if (label === 'Payment Summary') { section = 'payment'; continue }
+      if (label === 'Discount Summary') { section = 'discount'; continue }
       if (label === 'Channel Summary') { section = 'channel'; channel = ''; continue }
       if (label === 'Category Summary (Sale Item Quantity)') { section = 'catqty'; continue }
       if (label === 'Category Summary') { section = 'cat'; continue }
@@ -236,7 +247,20 @@ export function parseRistaPOSFile(fileContent: string | ArrayBuffer, fileName = 
 
     switch (section) {
       case 'payment':
-        if (indent === 1) result.summary[paymentColumn(label)] += total
+        if (indent === 1) {
+          const col = paymentColumn(label)
+          ;(result.summary[col] as number) = (result.summary[col] as number) + total
+        }
+        break
+      case 'discount':
+        if (indent === 1) {
+          const amt = Math.abs(total)
+          const lower = label.toLowerCase()
+          if (lower.includes('zomato')) result.summary.discount_breakdown.zomato += amt
+          else if (lower.includes('swiggy')) result.summary.discount_breakdown.swiggy += amt
+          else if (lower.includes('voucher') || /^f[a-z]{2}[a-z0-9]{6,}$/i.test(label)) result.summary.discount_breakdown.voucher += amt
+          else result.summary.discount_breakdown.other += amt
+        }
         break
       case 'txn':
         if (indent === 1 && label === 'No. of Transactions') result.summary.total_orders = Math.round(total)
@@ -264,7 +288,15 @@ export function parseRistaPOSFile(fileContent: string | ArrayBuffer, fileName = 
   }
 
   for (const k of Object.keys(result.summary) as (keyof SalesSummary)[]) {
-    result.summary[k] = round2(result.summary[k])
+    if (k === 'discount_breakdown') {
+      const db = result.summary.discount_breakdown
+      db.voucher = round2(db.voucher)
+      db.zomato = round2(db.zomato)
+      db.swiggy = round2(db.swiggy)
+      db.other = round2(db.other)
+    } else {
+      (result.summary[k] as number) = round2(result.summary[k] as number)
+    }
   }
 
   result.categories = Array.from(categoryMap.entries())

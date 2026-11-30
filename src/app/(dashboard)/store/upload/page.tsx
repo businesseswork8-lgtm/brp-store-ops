@@ -160,6 +160,7 @@ export default function UploadPage() {
         const { error } = await supabase.from('daily_sales_summary').upsert({
           ...base,
           gross_sales: s.gross_sales, net_sales: s.net_sales, total_discount: s.total_discount,
+          discount_breakdown: s.discount_breakdown,
           total_tax: s.total_tax, service_charges: s.service_charges, total_orders: s.total_orders,
           cash_amount: s.cash_amount, upi_amount: s.upi_amount, card_amount: s.card_amount,
           swiggy_amount: s.swiggy_amount, zomato_amount: s.zomato_amount, other_online_amount: s.other_online_amount,

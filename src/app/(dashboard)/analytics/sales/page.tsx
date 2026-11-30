@@ -21,6 +21,7 @@ interface DailySalesSummary {
   gross_sales: number;
   net_sales: number;
   total_discount: number;
+  discount_breakdown?: { voucher?: number; zomato?: number; swiggy?: number; other?: number } | null;
   total_tax: number;
   total_orders: number;
   cash_amount: number;
@@ -302,6 +303,12 @@ export default function SalesAnalyticsPage() {
           <div className={styles.statTitle}>Total Discounts</div>
           <div className={styles.statValue} style={{ color: 'var(--warning)' }}>
             {formatCurrency(totalDiscount)}
+          </div>
+          <div style={{ marginTop: '0.5rem', fontSize: '0.75rem', color: 'var(--text-secondary)', display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '0.25rem 0.75rem' }}>
+            <span>Voucher: <strong>{formatCurrency(salesData.reduce((acc, r) => acc + Number(r.discount_breakdown?.voucher || 0), 0))}</strong></span>
+            <span>Zomato: <strong>{formatCurrency(salesData.reduce((acc, r) => acc + Number(r.discount_breakdown?.zomato || 0), 0))}</strong></span>
+            <span>Swiggy: <strong>{formatCurrency(salesData.reduce((acc, r) => acc + Number(r.discount_breakdown?.swiggy || 0), 0))}</strong></span>
+            <span>Other: <strong>{formatCurrency(salesData.reduce((acc, r) => acc + Number(r.discount_breakdown?.other || 0), 0))}</strong></span>
           </div>
         </div>
 

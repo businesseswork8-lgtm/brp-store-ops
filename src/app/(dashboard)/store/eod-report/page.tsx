@@ -586,6 +586,14 @@ export default function EODReportPage() {
                   <div style={{ fontSize: '1.3rem', fontWeight: 700, color: 'var(--warning)' }}>
                     {formatCurrency(posSales.total_discount)}
                   </div>
+                  {(posSales as { discount_breakdown?: { voucher?: number; zomato?: number; swiggy?: number; other?: number } }).discount_breakdown && (
+                    <div style={{ marginTop: '0.5rem', fontSize: '0.75rem', color: 'var(--text-secondary)', display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '0.25rem 0.75rem' }}>
+                      <span>Voucher: <strong>{formatCurrency((posSales as { discount_breakdown?: { voucher?: number } }).discount_breakdown?.voucher || 0)}</strong></span>
+                      <span>Zomato: <strong>{formatCurrency((posSales as { discount_breakdown?: { zomato?: number } }).discount_breakdown?.zomato || 0)}</strong></span>
+                      <span>Swiggy: <strong>{formatCurrency((posSales as { discount_breakdown?: { swiggy?: number } }).discount_breakdown?.swiggy || 0)}</strong></span>
+                      <span>Other: <strong>{formatCurrency((posSales as { discount_breakdown?: { other?: number } }).discount_breakdown?.other || 0)}</strong></span>
+                    </div>
+                  )}
                 </div>
 
                 <div style={{ padding: '1rem', background: 'var(--bg-secondary)', borderRadius: '8px' }}>
