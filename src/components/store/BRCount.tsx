@@ -29,6 +29,7 @@ export function BRCount() {
   const [staffList, setStaffList] = useState<StaffMember[]>([]);
   const [staff, setStaff] = useState('');
   const [search, setSearch] = useState('');
+  const [categoryFilter, setCategoryFilter] = useState('all');
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [toast, setToast] = useState<{ message: string; type: 'success' | 'error' } | null>(null);
@@ -299,7 +300,10 @@ export function BRCount() {
   if (!store) return <div className={styles.container}>No store is assigned to this login.</div>;
 
   const term = search.trim().toLowerCase();
-  const shown = flavours.filter(f => !term || f.name.toLowerCase().includes(term));
+  const shown = flavours.filter(f =>
+    (categoryFilter === 'all' || f.item_categories.name === categoryFilter) &&
+    (!term || f.name.toLowerCase().includes(term))
+  );
   const ranges = Array.from(new Set(shown.map(f => f.item_categories.name)));
   const filled = flavours.filter(f => !boxEntryEmpty(cur[f.id] || EMPTY)).length;
   const missingCount = flavours.length - filled;
@@ -368,7 +372,30 @@ export function BRCount() {
           <option value="">⚠️ Select who is weighing (required for auto-save)</option>
           {staffList.map(s => <option key={s.id} value={s.id}>{s.name}</option>)}
         </select>
-        <input className={styles.input} style={{ flex: 1, minWidth: 180 }} placeholder="Search flavour…" value={search} onChange={e => setSearch(e.target.value)} />
+        <input className={styles.input} style={{ flex: 1, minWidth: 180 }} placeholder="Search item or flavour…" value={search} onChange={e => setSearch(e.target.value)} />
+      </div>
+
+      {/* Category filter pills */}
+      <div style={{ display: 'flex', gap: '0.4rem', flexWrap: 'wrap', marginTop: '0.6rem' }}>
+        {['all', ...Array.from(new Set(flavours.map(f => f.item_categories.name)))].map(cat => (
+          <button
+            key={cat}
+            type="button"
+            onClick={() => setCategoryFilter(cat)}
+            style={{
+              padding: '0.3rem 0.7rem',
+              fontSize: '0.78rem',
+              fontWeight: 600,
+              borderRadius: '999px',
+              border: '1px solid var(--border-color)',
+              background: categoryFilter === cat ? 'var(--primary)' : 'var(--bg-secondary)',
+              color: categoryFilter === cat ? '#fff' : 'var(--text-secondary)',
+              cursor: 'pointer',
+            }}
+          >
+            {cat === 'all' ? `All (${flavours.length})` : `${cat} (${flavours.filter(f => f.item_categories.name === cat).length})`}
+          </button>
+        ))}
       </div>
 
       {/* Helpful 1-click speed shortcuts */}
