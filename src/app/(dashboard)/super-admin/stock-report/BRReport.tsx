@@ -348,8 +348,9 @@ export function BRReport() {
       const unopened = Number(editModal.unopened_boxes) || 0;
       const gross = Number(editModal.open_box_gross) || 0;
       const isRollCake = editModal.flavour.toLowerCase().includes('roll cake');
+      const isIranian = editModal.flavour.toLowerCase().includes('iranian');
       const tareGrams = isRollCake ? 310 : EMPTY_BOX_GRAMS;
-      const fullBoxGrams = isRollCake ? 900 : FULL_BOX_GRAMS;
+      const fullBoxGrams = isRollCake ? (isIranian ? 637 : 900) : FULL_BOX_GRAMS;
       const openNet = gross > 0 ? Math.max(0, gross - tareGrams) : 0;
       const computedGrams = unopened * fullBoxGrams + openNet;
 
@@ -1606,7 +1607,7 @@ export function BRReport() {
             <div style={{ display: 'flex', flexDirection: 'column', gap: '1rem', marginBottom: '1.25rem' }}>
               <div>
                 <label style={{ display: 'block', fontSize: '0.85rem', fontWeight: 600, marginBottom: '0.3rem' }}>
-                  Unopened Sealed Boxes ({editModal.flavour.toLowerCase().includes('roll cake') ? '900 g' : '2,250 g'} each):
+                  Unopened Sealed Boxes ({editModal.flavour.toLowerCase().includes('roll cake') ? (editModal.flavour.toLowerCase().includes('iranian') ? '637 g' : '900 g') : '2,250 g'} each):
                 </label>
                 <input
                   type="number"
