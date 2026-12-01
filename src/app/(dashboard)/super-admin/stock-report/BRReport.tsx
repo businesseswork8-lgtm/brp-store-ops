@@ -1500,8 +1500,10 @@ export function BRReport() {
             {(profile?.role === 'super_admin' || profile?.role === 'admin') && (() => {
               const byCat: Record<string, number> = {};
               let totalVal = 0;
-              for (const item of inventory as (typeof inventory[number] & { bulk_price?: number })[]) {
-                const val = ((Number(item.net_grams) || 0) / FULL_BOX_GRAMS) * (Number(item.bulk_price) || 0);
+              for (const item of inventory as (typeof inventory[number] & { bulk_price?: number; rate?: number; full_box_grams?: number | null })[]) {
+                const boxGrams = Number(item.full_box_grams) > 0 ? Number(item.full_box_grams) : FULL_BOX_GRAMS;
+                const price = Number(item.rate) > 0 ? Number(item.rate) : (Number(item.bulk_price) || 0);
+                const val = ((Number(item.net_grams) || 0) / boxGrams) * price;
                 totalVal += val;
                 const cat = item.range_name || 'Other';
                 byCat[cat] = (byCat[cat] || 0) + val;
