@@ -21,17 +21,15 @@ WITH mappings(sales_key, item_code, size_name) AS (
     ('Red Velvet Roll Cake Slice',          'RC-006', 'Roll Cake Slice'),
     ('Red Velvet Roll Cake 900 gm',         'RC-006', 'Roll Cake 900 gm')
 )
-INSERT INTO br_sales_map (brand_id, sales_key, item_id, size_id, ignored)
+INSERT INTO br_sales_map (brand_id, sales_key, item_id, size_id)
 SELECT
   '22222222-2222-2222-2222-222222222222'::uuid,
   m.sales_key,
   i.id,
-  z.id,
-  false
+  z.id
 FROM mappings m
 JOIN items i ON i.code = m.item_code
 JOIN br_serving_sizes z ON z.brand_id = '22222222-2222-2222-2222-222222222222' AND z.name = m.size_name
 ON CONFLICT (brand_id, sales_key) DO UPDATE SET
   item_id = EXCLUDED.item_id,
-  size_id = EXCLUDED.size_id,
-  ignored = false;
+  size_id = EXCLUDED.size_id;
