@@ -30,6 +30,7 @@ export function BRSettings({ canEdit, flavours, part, onChanged, currentTares }:
   const [linesErr, setLinesErr] = useState<string | null>(null);
   const [view, setView] = useState<'none' | 'matched' | 'skipped' | 'all'>('none');
   const [search, setSearch] = useState('');
+  const [catFilter, setCatFilter] = useState('all');
   const [skipWords, setSkipWords] = useState<string | null>(null);
   const [skipEdit, setSkipEdit] = useState<string | null>(null);
   const [pick, setPick] = useState<Record<string, { item: string; size: string }>>({});
@@ -165,7 +166,9 @@ export function BRSettings({ canEdit, flavours, part, onChanged, currentTares }:
   };
 
   const viewLines = lines.filter(VIEWS[view]);
-  const shownLines = viewLines.filter(matchesSearch);
+  const shownLines = viewLines
+    .filter(l => catFilter === 'all' || (l.category || 'Uncategorized') === catFilter)
+    .filter(matchesSearch);
   const countOf = (v: keyof typeof VIEWS) => lines.filter(VIEWS[v]).length;
   const countMatchesInAll = lines.filter(matchesSearch).length;
   const activeSizes = sizes.filter(z => z.is_active);
@@ -293,6 +296,27 @@ export function BRSettings({ canEdit, flavours, part, onChanged, currentTares }:
               </button>
             )}
           </div>
+        </div>
+        <div style={{ display: 'flex', gap: '0.4rem', flexWrap: 'wrap', margin: '0.6rem 0 0.9rem' }}>
+          {['all', ...Array.from(new Set(viewLines.map(l => l.category || 'Uncategorized'))).sort()].map(cat => (
+            <button
+              key={cat}
+              type="button"
+              onClick={() => setCatFilter(cat)}
+              style={{
+                padding: '0.28rem 0.65rem',
+                fontSize: '0.78rem',
+                fontWeight: 600,
+                borderRadius: '999px',
+                border: '1px solid var(--border-color)',
+                background: catFilter === cat ? 'var(--primary)' : 'var(--bg-secondary)',
+                color: catFilter === cat ? '#fff' : 'var(--text-secondary)',
+                cursor: 'pointer',
+              }}
+            >
+              {cat === 'all' ? `All (${viewLines.length})` : `${cat} (${viewLines.filter(l => (l.category || 'Uncategorized') === cat).length})`}
+            </button>
+          ))}
         </div>
         {query && shownLines.length > 0 && (
           <div style={{ fontSize: '0.82rem', color: 'var(--text-secondary)', marginBottom: '0.75rem' }}>
