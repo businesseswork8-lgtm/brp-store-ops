@@ -1171,37 +1171,55 @@ export function BRReport() {
                     </tr>
                   </thead>
                   <tbody>
-                    {(period === '1d' ? over1d : overPeriod).sort((a, b) => b.shortageGrams - a.shortageGrams).map(r => (
-                      <React.Fragment key={r.item_id}>
-                      <tr style={{ background: 'rgba(255,23,68,0.05)' }}>
-                        <td className={styles.stickyCol} style={{ fontWeight: 600 }}>
-                          {r.flavour}
-                          <div style={{ fontSize: '0.72rem', color: 'var(--text-secondary)' }}>{r.range_name}</div>
-                        </td>
-                        <td className={styles.alignRight}>{grams(r.used)}</td>
-                        <td className={styles.alignRight}>{renderSoldCell(r.item_id, r.sold, `over-${r.item_id}`)}</td>
-                        <td className={styles.alignRight}>
-                          <div style={{ fontWeight: 600 }}>{grams('calculatedAllowance' in r ? r.calculatedAllowance : r.allowance)}</div>
-                          <div style={{ fontSize: '0.7rem', color: 'var(--text-secondary)' }}>
-                            {(('calculatedAllowance' in r ? r.calculatedAllowance : r.allowance) ?? 0) > Math.round((r.sold || 0) * ((r.allowancePercent ?? 5) / 100))
-                              ? 'Base buffer (tasting & thaw)'
-                              : `${r.allowancePercent ?? 5}% of sales`}
-                          </div>
-                        </td>
-                        <td className={styles.alignRight}>{r.wasted ? grams(r.wasted) : '—'}</td>
-                        <td className={styles.alignRight} style={{ fontWeight: 700, color: 'var(--danger)', fontSize: '1.05rem' }}>
-                          +{grams(r.shortageGrams)}
-                        </td>
-                        <td className={styles.alignRight} style={{ fontWeight: 700, color: 'var(--danger)' }}>
-                          +{(r.shortageGrams / 1000).toFixed(3)} kg
-                        </td>
-                        <td className={styles.alignCenter}>
-                          <span className={styles.badgeDanger}>⚠ OVER LIMIT</span>
-                        </td>
-                      </tr>
-                      {renderSoldBreakdownRow(r.item_id, `over-${r.item_id}`, 8)}
-                      </React.Fragment>
-                    ))}
+                    {(() => {
+                      const allOver = [...(period === '1d' ? over1d : overPeriod)].sort((a, b) => b.shortageGrams - a.shortageGrams);
+                      const iceCreamOver = allOver.filter(r => !/roll cake/i.test(r.range_name || '') && !/roll cake/i.test(r.flavour || ''));
+                      const rollCakeOver = allOver.filter(r => /roll cake/i.test(r.range_name || '') || /roll cake/i.test(r.flavour || ''));
+                      const groups = [
+                        { label: '🍨 Ice Cream', rows: iceCreamOver },
+                        { label: '🍰 Roll Cake', rows: rollCakeOver },
+                      ].filter(g => g.rows.length > 0);
+                      return groups.map(g => (
+                        <React.Fragment key={g.label}>
+                          <tr>
+                            <td colSpan={8} style={{ fontWeight: 700, fontSize: '0.8rem', textTransform: 'uppercase', letterSpacing: '0.04em', color: 'var(--text-secondary)', background: 'rgba(255,255,255,0.03)', padding: '0.5rem 0.75rem' }}>
+                              {g.label} ({g.rows.length})
+                            </td>
+                          </tr>
+                          {g.rows.map(r => (
+                            <React.Fragment key={r.item_id}>
+                            <tr style={{ background: 'rgba(255,23,68,0.05)' }}>
+                              <td className={styles.stickyCol} style={{ fontWeight: 600 }}>
+                                {r.flavour}
+                                <div style={{ fontSize: '0.72rem', color: 'var(--text-secondary)' }}>{r.range_name}</div>
+                              </td>
+                              <td className={styles.alignRight}>{grams(r.used)}</td>
+                              <td className={styles.alignRight}>{renderSoldCell(r.item_id, r.sold, `over-${r.item_id}`)}</td>
+                              <td className={styles.alignRight}>
+                                <div style={{ fontWeight: 600 }}>{grams('calculatedAllowance' in r ? r.calculatedAllowance : r.allowance)}</div>
+                                <div style={{ fontSize: '0.7rem', color: 'var(--text-secondary)' }}>
+                                  {(('calculatedAllowance' in r ? r.calculatedAllowance : r.allowance) ?? 0) > Math.round((r.sold || 0) * ((r.allowancePercent ?? 5) / 100))
+                                    ? 'Base buffer (tasting & thaw)'
+                                    : `${r.allowancePercent ?? 5}% of sales`}
+                                </div>
+                              </td>
+                              <td className={styles.alignRight}>{r.wasted ? grams(r.wasted) : '—'}</td>
+                              <td className={styles.alignRight} style={{ fontWeight: 700, color: 'var(--danger)', fontSize: '1.05rem' }}>
+                                +{grams(r.shortageGrams)}
+                              </td>
+                              <td className={styles.alignRight} style={{ fontWeight: 700, color: 'var(--danger)' }}>
+                                +{(r.shortageGrams / 1000).toFixed(3)} kg
+                              </td>
+                              <td className={styles.alignCenter}>
+                                <span className={styles.badgeDanger}>⚠ OVER LIMIT</span>
+                              </td>
+                            </tr>
+                            {renderSoldBreakdownRow(r.item_id, `over-${r.item_id}`, 8)}
+                            </React.Fragment>
+                          ))}
+                        </React.Fragment>
+                      ));
+                    })()}
                   </tbody>
                 </table>
               </div>
