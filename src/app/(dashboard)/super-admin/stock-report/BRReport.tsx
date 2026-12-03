@@ -785,8 +785,10 @@ export function BRReport() {
   const rowsWithCalc = rows.map(r => {
     const pct = flavourAllowMap[r.item_id] ?? (r.allowancePercent || 5);
     const salesAllow = Math.round((r.sold || 0) * (pct / 100));
+    const isRollCake = /roll cake/i.test(r.flavour || '');
     // 20g daily base floor for customer sample spoons (5-10g) & evening softening/scale shift (10-15g)
-    const allow = Math.max(20, salesAllow);
+    // Roll cake has no tasting: 10g allowance only if there are sales, 0g if no sales
+    const allow = isRollCake ? ((r.sold || 0) > 0 ? 10 : 0) : Math.max(20, salesAllow);
     const gap = r.gap ?? 0;
     const isCounted = r.opening !== null && r.closing !== null;
     const netShortage = gap - allow;
