@@ -22,8 +22,20 @@ type Item = {
   name: string;
   uom: string;
   tare_grams: number;
+  full_box_grams: number | null;
+  category_name?: string | null;
   rista_unit: string | null;
 };
+
+function getFullBoxGrams(item: { name?: string | null; full_box_grams?: number | null; category_name?: string | null }): number {
+  if (item.full_box_grams && item.full_box_grams > 0) return item.full_box_grams;
+  const name = (item.name || '').toLowerCase();
+  const cat = (item.category_name || '').toLowerCase();
+  if (name.includes('roll cake') || cat.includes('roll cake')) {
+    return name.includes('iranian') ? 637 : 900;
+  }
+  return FULL_BOX_GRAMS;
+}
 
 type StaffMember = { id: string; name: string };
 
@@ -38,7 +50,7 @@ type Delivery = {
   created_at: string;
   po_reference: string | null;
   staff_member_id: string | null;
-  items: { id?: string; name: string; uom: string; tare_grams?: number; rista_unit: string | null } | null;
+  items: { id?: string; name: string; uom: string; tare_grams?: number; full_box_grams?: number | null; rista_unit: string | null } | null;
   staff_members: { id?: string; name: string } | null;
 };
 
@@ -46,6 +58,7 @@ type EditModalState = {
   id: string;
   itemName: string;
   isBox: boolean;
+  fullBoxGrams: number;
   unit: string;
   entry_date: string;
   qty: string;
@@ -109,7 +122,7 @@ export default function DeliveriesPage() {
   const fetchDeliveries = useCallback(async (storeId: string) => {
     const { data, error } = await supabase
       .from('purchase_orders')
-      .select('id, store_id, item_id, entry_date, quantity, boxes, movement, created_at, po_reference, staff_member_id, items(id, name, uom, tare_grams, rista_unit), staff_members(id, name)')
+      .select('id, store_id, item_id, entry_date, quantity, boxes, movement, created_at, po_reference, staff_member_id, items(id, name, uom, tare_grams, full_box_grams, rista_unit), staff_members(id, name)')
       .eq('store_id', storeId)
       .order('entry_date', { ascending: false })
       .order('created_at', { ascending: false })
@@ -129,16 +142,31 @@ export default function DeliveriesPage() {
     const [{ data: st }, { data: itemRows }] = await Promise.all([
       supabase.from('staff_members').select('id, name').eq('store_id', store.id).eq('is_active', true).order('name'),
       supabase.from('items')
-        .select('id, name, uom, tare_grams, rista_unit, item_categories!inner(brand_id, is_flavour)')
+        .select('id, name, uom, tare_grams, full_box_grams, rista_unit, item_categories!inner(brand_id, is_flavour, name)')
         .eq('is_active', true)
         .eq('item_categories.brand_id', store.brand_id)
         .order('name'),
     ]);
 
     const br = isBRStore(store);
-    const rows = (itemRows || []).filter(i => !br || (i as unknown as { item_categories: { is_flavour: boolean } }).item_categories?.is_flavour);
+    const rows = (itemRows || []).filter(i => {
+      if (!br) return true;
+      const cat = (i as unknown as { item_categories: { is_flavour: boolean; name?: string } }).item_categories;
+      return Boolean(cat?.is_flavour || /roll cake/i.test(cat?.name || '') || /roll cake/i.test(i.name || ''));
+    });
     setStaffList(st || []);
-    setItems(rows.map(i => ({ id: i.id, name: i.name, uom: i.uom, tare_grams: Number(i.tare_grams) || 0, rista_unit: i.rista_unit })));
+    setItems(rows.map(i => {
+      const cat = (i as unknown as { item_categories: { name?: string } }).item_categories;
+      return {
+        id: i.id,
+        name: i.name,
+        uom: i.uom,
+        tare_grams: Number(i.tare_grams) || 0,
+        full_box_grams: i.full_box_grams === null || i.full_box_grams === undefined ? null : Number(i.full_box_grams),
+        category_name: cat?.name || null,
+        rista_unit: i.rista_unit,
+      };
+    }));
 
     await fetchDeliveries(store.id);
     setLoading(false);
@@ -226,7 +254,7 @@ export default function DeliveriesPage() {
         store_id: store.id,
         item_id: item.id,
         entry_date: entryDateToUse,
-        quantity: isBox(item) ? n * FULL_BOX_GRAMS : fromDisplay(n, item.rista_unit, item.uom),
+        quantity: isBox(item) ? n * getFullBoxGrams(item) : fromDisplay(n, item.rista_unit, item.uom),
         boxes: isBox(item) ? n : null,
         movement: move,
         supplier_name: move === 'received' ? 'Warehouse' : null,
@@ -270,10 +298,13 @@ export default function DeliveriesPage() {
       ? toDisplay(Number(d.quantity), d.items.rista_unit, d.items.uom)
       : d.quantity;
 
+    const fullBoxGrams = getFullBoxGrams({ name: d.items?.name, full_box_grams: d.items?.full_box_grams });
+
     setEditItem({
       id: d.id,
       itemName: d.items?.name || 'Item',
       isBox: Boolean(isBoxItem),
+      fullBoxGrams,
       unit,
       entry_date: d.entry_date || today,
       qty: String(shownQty),
@@ -310,7 +341,7 @@ export default function DeliveriesPage() {
       const matchingItem = items.find(i => i.name === editItem.itemName);
       const ristaUnit = matchingItem?.rista_unit || null;
       const uom = matchingItem?.uom || 'grams';
-      const quantity = editItem.isBox ? n * FULL_BOX_GRAMS : fromDisplay(n, ristaUnit, uom);
+      const quantity = editItem.isBox ? n * editItem.fullBoxGrams : fromDisplay(n, ristaUnit, uom);
 
       const { error } = await supabase
         .from('purchase_orders')
@@ -740,7 +771,7 @@ export default function DeliveriesPage() {
                         />
                         {isBox(i) && v.trim() !== '' && n > 0 && (
                           <div style={{ fontSize: '0.8rem', color: 'var(--text-secondary)' }}>
-                            = {(n * FULL_BOX_GRAMS / 1000).toFixed(2)} kg
+                            = {(n * getFullBoxGrams(i) / 1000).toFixed(2)} kg
                           </div>
                         )}
                       </div>
@@ -852,7 +883,7 @@ export default function DeliveriesPage() {
         <>
           <p className={styles.statusText} style={{ marginBottom: '1rem' }}>
             When stock arrives today, type the quantity next to <strong>every item that was received</strong> and press Save once.
-            {anyBox && <> Ice cream: enter number of <strong>packed boxes</strong> (1 box = {FULL_BOX_GRAMS} g).</>}
+            {anyBox && <> Ice cream: enter number of <strong>packed boxes</strong> (1 box = {FULL_BOX_GRAMS} g; roll cake = 900 g).</>}
           </p>
 
           <div className={styles.controls} style={{ display: 'flex', gap: '0.75rem', flexWrap: 'wrap', marginBottom: '1rem' }}>
@@ -907,7 +938,7 @@ export default function DeliveriesPage() {
                     />
                     {isBox(i) && v.trim() !== '' && n > 0 && (
                       <div style={{ fontSize: '0.8rem', color: 'var(--text-secondary)' }}>
-                        = {(n * FULL_BOX_GRAMS / 1000).toFixed(2)} kg
+                        = {(n * getFullBoxGrams(i) / 1000).toFixed(2)} kg
                       </div>
                     )}
                   </div>
@@ -1067,7 +1098,7 @@ export default function DeliveriesPage() {
                 />
                 {editItem.isBox && Number(editItem.qty) > 0 && (
                   <div style={{ fontSize: '0.8rem', color: 'var(--text-secondary)', marginTop: '0.25rem' }}>
-                    = {(Number(editItem.qty) * FULL_BOX_GRAMS / 1000).toFixed(2)} kg ice cream
+                    = {(Number(editItem.qty) * editItem.fullBoxGrams / 1000).toFixed(2)} kg
                   </div>
                 )}
               </div>
