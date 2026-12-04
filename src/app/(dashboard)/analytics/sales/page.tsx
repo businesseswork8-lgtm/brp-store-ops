@@ -4,6 +4,7 @@ import { istDate, addDays, displayDate, shortDate } from '@/lib/dates';
 import React, { useState, useEffect } from 'react';
 import Link from 'next/link';
 import { createClient } from '@/lib/supabase/client';
+import { canEditStore, filterStoresForProfile, MyProfile } from '@/lib/hooks/useActiveStore';
 import styles from '../analytics.module.css';
 
 interface Store {
@@ -45,6 +46,8 @@ export default function SalesAnalyticsPage() {
   const yesterdayShiftDate = addDays(activeShiftDate, -1);
 
   const [stores, setStores] = useState<Store[]>([]);
+  const [profile, setProfile] = useState<MyProfile | null>(null);
+  const [profileReady, setProfileReady] = useState(false);
   const [selectedStore, setSelectedStore] = useState<string>('all');
   const [selectedDate, setSelectedDate] = useState<string>(activeShiftDate);
   
@@ -60,16 +63,26 @@ export default function SalesAnalyticsPage() {
         setSelectedDate(d);
       }
     }
-    fetchStores();
+    initMeta();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   useEffect(() => {
-    fetchData();
-  }, [selectedStore, selectedDate]);
+    if (profileReady) fetchData();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [selectedStore, selectedDate, profileReady]);
 
-  const fetchStores = async () => {
+  const initMeta = async () => {
+    const { data: { user } } = await supabase.auth.getUser();
+    let prof: MyProfile | null = null;
+    if (user) {
+      const { data: p } = await supabase.from('profiles').select('id, role, full_name, store_access, can_edit').eq('id', user.id).single();
+      prof = p as MyProfile | null;
+    }
     const { data } = await supabase.from('stores').select('id, name, code, brands(name)').eq('is_active', true).order('name');
-    if (data) setStores(data as any);
+    setProfile(prof);
+    if (data) setStores(filterStoresForProfile(data as unknown as Store[], prof));
+    setProfileReady(true);
   };
 
   const fetchData = async () => {
@@ -89,6 +102,8 @@ export default function SalesAnalyticsPage() {
 
       if (selectedStore !== 'all') {
         query = query.eq('store_id', selectedStore);
+      } else if (profile?.role === 'admin' && (profile.store_access?.length || 0) > 0) {
+        query = query.in('store_id', profile.store_access!);
       }
       
       const { data, error } = await query;
@@ -146,13 +161,16 @@ export default function SalesAnalyticsPage() {
   const totalCash = salesData.reduce((acc, curr) => acc + Number(curr.cash_amount || 0), 0);
   const totalUpi = salesData.reduce((acc, curr) => acc + Number(curr.upi_amount || 0), 0);
   const totalCard = salesData.reduce((acc, curr) => acc + Number(curr.card_amount || 0), 0);
-  const grandChannelTotal = totalSwiggy + totalZomato + totalCash + totalUpi + totalCard || 1;
+  const totalOtherOnline = salesData.reduce((acc, curr) => acc + Number(curr.other_online_amount || 0), 0);
+  const grandChannelTotal = totalSwiggy + totalZomato + totalCash + totalUpi + totalCard + totalOtherOnline || 1;
   const upiPct = Math.round((totalUpi / grandChannelTotal) * 100);
   const cardPct = Math.round((totalCard / grandChannelTotal) * 100);
+  const otherPct = Math.round((totalOtherOnline / grandChannelTotal) * 100);
 
   const swiggyPct = Math.round((totalSwiggy / grandChannelTotal) * 100);
   const zomatoPct = Math.round((totalZomato / grandChannelTotal) * 100);
   const cashPct = Math.round((totalCash / grandChannelTotal) * 100);
+  const canUpload = canEditStore(profile, selectedStore === 'all' ? null : selectedStore);
 
   return (
     <div className={styles.container}>
@@ -354,6 +372,11 @@ export default function SalesAnalyticsPage() {
           <div style={{ width: `${cardPct}%`, background: '#9e9eb8', display: 'flex', alignItems: 'center', justifyContent: 'center', fontSize: '0.75rem', fontWeight: 700, color: '#fff' }}>
             {cardPct > 5 ? `${cardPct}%` : ''}
           </div>
+          {totalOtherOnline > 0 && (
+            <div style={{ width: `${otherPct}%`, background: '#00bcd4', display: 'flex', alignItems: 'center', justifyContent: 'center', fontSize: '0.75rem', fontWeight: 700, color: '#fff' }}>
+              {otherPct > 5 ? `${otherPct}%` : ''}
+            </div>
+          )}
         </div>
 
         <div style={{ display: 'flex', gap: '2rem', flexWrap: 'wrap', fontSize: '0.9rem' }}>
@@ -377,6 +400,12 @@ export default function SalesAnalyticsPage() {
             <span style={{ width: '12px', height: '12px', borderRadius: '50%', background: '#9e9eb8', display: 'inline-block' }}></span>
             <span>Card: <strong>{formatCurrency(totalCard)} ({cardPct}%)</strong></span>
           </div>
+          {totalOtherOnline > 0 && (
+            <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
+              <span style={{ width: '12px', height: '12px', borderRadius: '50%', background: '#00bcd4', display: 'inline-block' }}></span>
+              <span>Other Online: <strong>{formatCurrency(totalOtherOnline)} ({otherPct}%)</strong></span>
+            </div>
+          )}
         </div>
       </div>
 
@@ -432,10 +461,14 @@ export default function SalesAnalyticsPage() {
                 <tr>
                   <td colSpan={9} style={{ textAlign: 'center', padding: '2.5rem', color: 'var(--text-secondary)' }}>
                     No sales reports uploaded for this date.
-                    <br />
-                    <Link href="/store/upload" style={{ color: 'var(--accent-primary)', marginTop: '0.5rem', display: 'inline-block' }}>
-                      Click here to upload Rista POS CSV report
-                    </Link>
+                    {canUpload && (
+                      <>
+                        <br />
+                        <Link href="/store/upload" style={{ color: 'var(--accent-primary)', marginTop: '0.5rem', display: 'inline-block' }}>
+                          Click here to upload Rista POS CSV report
+                        </Link>
+                      </>
+                    )}
                   </td>
                 </tr>
               ) : (

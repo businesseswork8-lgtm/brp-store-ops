@@ -1,12 +1,12 @@
 'use client';
 
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import Link from 'next/link';
 import { StockTabs } from '@/components/store/StockTabs';
 import { displayUnit, fromDisplay, toDisplay } from '@/lib/stock/units';
 import styles from '../store.module.css';
-import { useActiveStore } from '@/lib/hooks/useActiveStore';
-import { istDate, addDays, displayDate, shortDate, formatTime } from '@/lib/dates';
+import { canEditStore, useActiveStore } from '@/lib/hooks/useActiveStore';
+import { istDate, displayDate, shortDate, formatTime } from '@/lib/dates';
 import { isBRStore } from '@/lib/br';
 import { FULL_BOX_GRAMS } from '@/lib/icecream';
 
@@ -59,6 +59,8 @@ type EditModalState = {
   itemName: string;
   isBox: boolean;
   fullBoxGrams: number;
+  uom: string;
+  ristaUnit: string | null;
   unit: string;
   entry_date: string;
   qty: string;
@@ -75,10 +77,16 @@ export default function DeliveriesPage() {
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
 
-  // Permission check: Only Admin, Super Admin, or users with can_edit can edit / delete or backdate
-  const canEdit = profile?.role === 'admin' || profile?.role === 'super_admin' || profile?.can_edit === true;
+  // Super Admin or Admin with can_edit can edit/delete/backdate any date;
+  // Store staff can edit/delete deliveries only for today's shift.
+  const canEdit = canEditStore(profile, store?.id);
+  const prevStoreIdRef = useRef<string | null>(null);
 
-  const today = istDate();
+  const [today, setToday] = useState(() => istDate());
+  const canModifyRow = useCallback((entryDate: string) => {
+    if (canEdit) return true;
+    return profile?.role === 'store' && entryDate === today;
+  }, [canEdit, profile?.role, today]);
 
   // Active view:
   // 'today' = Quick entry for Today's shift
@@ -139,6 +147,19 @@ export default function DeliveriesPage() {
   const load = useCallback(async () => {
     if (!store) return;
     setLoading(true);
+    if (prevStoreIdRef.current !== store.id) {
+      prevStoreIdRef.current = store.id;
+      const d = istDate();
+      setToday(d);
+      setSelectedDate(d);
+      setViewMode('dates');
+      setShowAddForm(false);
+      setStaff('');
+      setNote('');
+      setQty({});
+      setEditItem(null);
+      setCustomNewDate('');
+    }
     const [{ data: st }, { data: itemRows }] = await Promise.all([
       supabase.from('staff_members').select('id, name').eq('store_id', store.id).eq('is_active', true).order('name'),
       supabase.from('items')
@@ -186,8 +207,15 @@ export default function DeliveriesPage() {
       map.set(d.entry_date, arr);
     }
     const groups = Array.from(map.entries()).map(([date, entries]) => {
-      const totalBoxes = entries.reduce((sum, i) => sum + (i.boxes || 0), 0);
-      const totalQuantity = entries.reduce((sum, i) => sum + Number(i.quantity || 0), 0);
+      const totalBoxes = entries.reduce((sum, i) => {
+        const sign = i.movement === 'transfer_out' ? -1 : 1;
+        return sum + sign * (i.boxes || 0);
+      }, 0);
+      const totalGrams = entries.reduce((sum, i) => {
+        if (i.items?.uom !== 'grams') return sum;
+        const sign = i.movement === 'transfer_out' ? -1 : 1;
+        return sum + sign * Number(i.quantity || 0);
+      }, 0);
       const receivers = Array.from(new Set(entries.map(i => i.staff_members?.name).filter(Boolean))) as string[];
       const notes = Array.from(new Set(entries.map(i => i.po_reference).filter(Boolean))) as string[];
       return {
@@ -195,7 +223,7 @@ export default function DeliveriesPage() {
         entries,
         count: entries.length,
         totalBoxes,
-        totalKg: totalQuantity / 1000,
+        totalKg: totalGrams / 1000,
         receivers,
         notes,
       };
@@ -284,10 +312,10 @@ export default function DeliveriesPage() {
     }
   };
 
-  // Open edit modal for any record (Admin only)
+  // Open edit modal (today for Store Staff, any date for Admin/Super Admin with edit rights)
   const startEdit = (d: Delivery) => {
-    if (!canEdit) {
-      showToast('Only Admin or Super Admin can edit delivery records.', 'error');
+    if (!canModifyRow(d.entry_date)) {
+      showToast('Past delivery records can only be edited by an Admin with edit rights or Super Admin.', 'error');
       return;
     }
     const isBoxItem = d.boxes !== null || (d.items && Number(d.items.tare_grams || 0) > 0);
@@ -305,6 +333,8 @@ export default function DeliveriesPage() {
       itemName: d.items?.name || 'Item',
       isBox: Boolean(isBoxItem),
       fullBoxGrams,
+      uom: d.items?.uom || 'grams',
+      ristaUnit: d.items?.rista_unit || null,
       unit,
       entry_date: d.entry_date || today,
       qty: String(shownQty),
@@ -314,13 +344,13 @@ export default function DeliveriesPage() {
     });
   };
 
-  // Save changes to edited record (Admin only)
+  // Save changes to edited record
   const saveEditedItem = async () => {
-    if (!canEdit) {
-      showToast('Only Admin or Super Admin can edit delivery records.', 'error');
+    if (!editItem || !store) return;
+    if (!canModifyRow(editItem.entry_date)) {
+      showToast('Past delivery records can only be edited by an Admin with edit rights or Super Admin.', 'error');
       return;
     }
-    if (!editItem || !store) return;
     const raw = (editItem.qty || '').trim();
     const n = Number(raw);
     if (raw === '' || isNaN(n) || n <= 0) {
@@ -338,10 +368,7 @@ export default function DeliveriesPage() {
 
     setSavingEdit(true);
     try {
-      const matchingItem = items.find(i => i.name === editItem.itemName);
-      const ristaUnit = matchingItem?.rista_unit || null;
-      const uom = matchingItem?.uom || 'grams';
-      const quantity = editItem.isBox ? n * editItem.fullBoxGrams : fromDisplay(n, ristaUnit, uom);
+      const quantity = editItem.isBox ? n * editItem.fullBoxGrams : fromDisplay(n, editItem.ristaUnit, editItem.uom);
 
       const { error } = await supabase
         .from('purchase_orders')
@@ -368,10 +395,10 @@ export default function DeliveriesPage() {
     }
   };
 
-  // Delete delivery entry (Admin only)
+  // Delete delivery entry (today for Store Staff, any date for Admin/Super Admin with edit rights)
   const remove = async (d: Delivery) => {
-    if (!canEdit) {
-      showToast('Only Admin or Super Admin can delete delivery records.', 'error');
+    if (!canModifyRow(d.entry_date)) {
+      showToast('Past delivery records can only be deleted by an Admin with edit rights or Super Admin.', 'error');
       return;
     }
     if (!store || !confirm(`Delete delivery of ${d.items?.name || 'this item'} on ${shortDate(d.entry_date)}?`)) return;
@@ -586,9 +613,9 @@ export default function DeliveriesPage() {
                         <span style={{ color: 'var(--accent-primary)', fontWeight: 600 }}>
                           📦 {group.count} item{group.count === 1 ? '' : 's'}
                         </span>
-                        {group.totalBoxes > 0 && (
+                        {group.totalBoxes !== 0 && (
                           <span style={{ fontWeight: 600 }}>
-                            🍨 {group.totalBoxes} packed box{group.totalBoxes === 1 ? '' : 'es'} ({group.totalKg.toFixed(2)} kg)
+                            🍨 {group.totalBoxes} packed box{Math.abs(group.totalBoxes) === 1 ? '' : 'es'} ({group.totalKg.toFixed(2)} kg)
                           </span>
                         )}
                         {group.receivers.length > 0 && (
@@ -695,12 +722,18 @@ export default function DeliveriesPage() {
                     </div>
                   </div>
                 )}
-                <div>
-                  <div style={{ fontSize: '0.75rem', color: 'var(--text-secondary)', textTransform: 'uppercase' }}>Total Weight</div>
-                  <div style={{ fontSize: '1.25rem', fontWeight: 700 }}>
-                    {(selectedDateEntries.reduce((s, d) => s + Number(d.quantity || 0), 0) / 1000).toFixed(2)} kg
+                {selectedDateEntries.some(d => d.items?.uom === 'grams') && (
+                  <div>
+                    <div style={{ fontSize: '0.75rem', color: 'var(--text-secondary)', textTransform: 'uppercase' }}>Net Weight</div>
+                    <div style={{ fontSize: '1.25rem', fontWeight: 700 }}>
+                      {(selectedDateEntries.reduce((s, d) => {
+                        if (d.items?.uom !== 'grams') return s;
+                        const sign = d.movement === 'transfer_out' ? -1 : 1;
+                        return s + sign * Number(d.quantity || 0);
+                      }, 0) / 1000).toFixed(2)} kg
+                    </div>
                   </div>
-                </div>
+                )}
               </div>
             </div>
           </div>
@@ -828,7 +861,7 @@ export default function DeliveriesPage() {
                       <th>Quantity Received</th>
                       <th>Received By</th>
                       <th>Challan / Note</th>
-                      {canEdit && <th style={{ textAlign: 'right' }}>Actions</th>}
+                      {(canEdit || selectedDateEntries.some(d => canModifyRow(d.entry_date))) && <th style={{ textAlign: 'right' }}>Actions</th>}
                     </tr>
                   </thead>
                   <tbody>
@@ -836,6 +869,7 @@ export default function DeliveriesPage() {
                       const isBoxItem = d.boxes !== null || (d.items && Number(d.items.tare_grams || 0) > 0);
                       const shownQty = d.boxes !== null ? d.boxes : d.items ? toDisplay(Number(d.quantity), d.items.rista_unit, d.items.uom) : d.quantity;
                       const unit = isBoxItem ? 'boxes' : d.items ? displayUnit(d.items.rista_unit, d.items.uom) : '';
+                      const canMod = canModifyRow(d.entry_date);
                       return (
                         <tr key={d.id}>
                           <td>{formatTime(d.created_at)}</td>
@@ -851,20 +885,26 @@ export default function DeliveriesPage() {
                           </td>
                           <td>{d.staff_members?.name || '—'}</td>
                           <td style={{ color: d.po_reference ? 'inherit' : 'var(--text-secondary)' }}>{d.po_reference || '—'}</td>
-                          {canEdit && (
+                          {(canEdit || selectedDateEntries.some(x => canModifyRow(x.entry_date))) && (
                             <td style={{ textAlign: 'right', whiteSpace: 'nowrap' }}>
-                              <button
-                                onClick={() => startEdit(d)}
-                                style={{ background: 'transparent', border: 'none', color: 'var(--accent-primary)', cursor: 'pointer', marginRight: '0.85rem', fontWeight: 600 }}
-                              >
-                                Edit
-                              </button>
-                              <button
-                                onClick={() => remove(d)}
-                                style={{ background: 'transparent', border: 'none', color: 'var(--danger)', cursor: 'pointer', fontWeight: 600 }}
-                              >
-                                Delete
-                              </button>
+                              {canMod ? (
+                                <>
+                                  <button
+                                    onClick={() => startEdit(d)}
+                                    style={{ background: 'transparent', border: 'none', color: 'var(--accent-primary)', cursor: 'pointer', marginRight: '0.85rem', fontWeight: 600 }}
+                                  >
+                                    Edit
+                                  </button>
+                                  <button
+                                    onClick={() => remove(d)}
+                                    style={{ background: 'transparent', border: 'none', color: 'var(--danger)', cursor: 'pointer', fontWeight: 600 }}
+                                  >
+                                    Delete
+                                  </button>
+                                </>
+                              ) : (
+                                <span style={{ fontSize: '0.78rem', color: 'var(--text-secondary)' }}>Locked</span>
+                              )}
                             </td>
                           )}
                         </tr>
@@ -883,7 +923,7 @@ export default function DeliveriesPage() {
         <>
           <p className={styles.statusText} style={{ marginBottom: '1rem' }}>
             When stock arrives today, type the quantity next to <strong>every item that was received</strong> and press Save once.
-            {anyBox && <> Ice cream: enter number of <strong>packed boxes</strong> (1 box = {FULL_BOX_GRAMS} g; roll cake = 900 g).</>}
+            {anyBox && <> Ice cream: enter number of <strong>packed boxes</strong> (1 box = {FULL_BOX_GRAMS} g; roll cake = 900 g, Iranian = 637 g).</>}
           </p>
 
           <div className={styles.controls} style={{ display: 'flex', gap: '0.75rem', flexWrap: 'wrap', marginBottom: '1rem' }}>
@@ -975,7 +1015,7 @@ export default function DeliveriesPage() {
                       <th>Quantity</th>
                       <th>By</th>
                       <th>Challan / Note</th>
-                      {canEdit && <th style={{ textAlign: 'right' }}>Actions</th>}
+                      {(canEdit || selectedDateEntries.some(d => canModifyRow(d.entry_date))) && <th style={{ textAlign: 'right' }}>Actions</th>}
                     </tr>
                   </thead>
                   <tbody>
@@ -983,6 +1023,7 @@ export default function DeliveriesPage() {
                       const isBoxItem = d.boxes !== null || (d.items && Number(d.items.tare_grams || 0) > 0);
                       const shownQty = d.boxes !== null ? d.boxes : d.items ? toDisplay(Number(d.quantity), d.items.rista_unit, d.items.uom) : d.quantity;
                       const unit = isBoxItem ? 'boxes' : d.items ? displayUnit(d.items.rista_unit, d.items.uom) : '';
+                      const canMod = canModifyRow(d.entry_date);
                       return (
                         <tr key={d.id}>
                           <td>{formatTime(d.created_at)}</td>
@@ -998,20 +1039,24 @@ export default function DeliveriesPage() {
                           </td>
                           <td>{d.staff_members?.name || '—'}</td>
                           <td style={{ color: d.po_reference ? 'inherit' : 'var(--text-secondary)' }}>{d.po_reference || '—'}</td>
-                          {canEdit && (
+                          {(canEdit || selectedDateEntries.some(x => canModifyRow(x.entry_date))) && (
                             <td style={{ textAlign: 'right', whiteSpace: 'nowrap' }}>
-                              <button
-                                onClick={() => startEdit(d)}
-                                style={{ background: 'transparent', border: 'none', color: 'var(--accent-primary)', cursor: 'pointer', marginRight: '0.85rem', fontWeight: 600 }}
-                              >
-                                Edit
-                              </button>
-                              <button
-                                onClick={() => remove(d)}
-                                style={{ background: 'transparent', border: 'none', color: 'var(--danger)', cursor: 'pointer', fontWeight: 600 }}
-                              >
-                                Delete
-                              </button>
+                              {canMod && (
+                                <>
+                                  <button
+                                    onClick={() => startEdit(d)}
+                                    style={{ background: 'transparent', border: 'none', color: 'var(--accent-primary)', cursor: 'pointer', marginRight: '0.85rem', fontWeight: 600 }}
+                                  >
+                                    Edit
+                                  </button>
+                                  <button
+                                    onClick={() => remove(d)}
+                                    style={{ background: 'transparent', border: 'none', color: 'var(--danger)', cursor: 'pointer', fontWeight: 600 }}
+                                  >
+                                    Delete
+                                  </button>
+                                </>
+                              )}
                             </td>
                           )}
                         </tr>
@@ -1025,8 +1070,8 @@ export default function DeliveriesPage() {
         </>
       )}
 
-      {/* EDIT MODAL: Restricted to Admin & Super Admin */}
-      {canEdit && editItem && (
+      {/* EDIT MODAL: Store staff can edit today's shift; Editors can edit any date */}
+      {editItem && canModifyRow(editItem.entry_date) && (
         <div style={{
           position: 'fixed',
           top: 0,
@@ -1077,7 +1122,8 @@ export default function DeliveriesPage() {
                   className={styles.input}
                   value={editItem.entry_date}
                   max={today}
-                  onChange={e => setEditItem({ ...editItem, entry_date: e.target.value })}
+                  disabled={!canEdit}
+                  onChange={e => canEdit && setEditItem({ ...editItem, entry_date: e.target.value })}
                   aria-label="Edit delivery date"
                 />
               </div>

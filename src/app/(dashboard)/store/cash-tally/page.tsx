@@ -1,10 +1,10 @@
 'use client';
 
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import Link from 'next/link';
 import styles from '../store.module.css';
 import { DENOMINATIONS, DailyCashTransaction } from '@/lib/types';
-import { useActiveStore } from '@/lib/hooks/useActiveStore';
+import { canEditStore, useActiveStore } from '@/lib/hooks/useActiveStore';
 import { istDate, addDays, displayDate, shortDate, formatDateTime, formatTime } from '@/lib/dates';
 
 type StaffMember = { id: string; name: string };
@@ -52,7 +52,9 @@ export default function CashTallyPage() {
   const [selectedStaff, setSelectedStaff] = useState('');
   const [counts, setCounts] = useState<Record<string, number>>({});
   const [hasSavedTally, setHasSavedTally] = useState(false);
+  const [hasSavedEveningTally, setHasSavedEveningTally] = useState(false);
   const [toast, setToast] = useState<{ message: string; type: 'success' | 'error' } | null>(null);
+  const prevStoreIdRef = useRef<string | null>(null);
 
   // Daily cash transactions (expenses & deposits)
   const [transactions, setTransactions] = useState<DailyCashTransaction[]>([]);
@@ -106,7 +108,7 @@ export default function CashTallyPage() {
           .gte('entry_date', startDate)
           .lte('entry_date', todayDate),
         supabase.from('daily_sales_summary')
-          .select('entry_date, cash_amount')
+          .select('entry_date, cash_amount, has_summary')
           .eq('store_id', store.id)
           .gte('entry_date', startDate)
           .lte('entry_date', todayDate),
@@ -147,7 +149,7 @@ export default function CashTallyPage() {
 
       (salesList || []).forEach(s => {
         const row = rowsMap.get(s.entry_date);
-        if (row && s.cash_amount !== null && s.cash_amount !== undefined) {
+        if (row && s.has_summary !== false && s.cash_amount !== null && s.cash_amount !== undefined) {
           row.posCash = Number(s.cash_amount);
         }
       });
@@ -209,11 +211,20 @@ export default function CashTallyPage() {
   const load = useCallback(async () => {
     if (!store) return;
     setLoading(true);
+    if (prevStoreIdRef.current !== store.id) {
+      prevStoreIdRef.current = store.id;
+      setSelectedStaff('');
+      setCounts({});
+      setTxAmount('');
+      setTxDescription('');
+      setTxStaff('');
+    }
     const activeMode = tab === 'history' ? 'evening' : tab;
     const [
       { data: staff },
       { data: tally },
       { data: morningTally },
+      { data: eveningTally },
       { data: txs },
       { data: salesSummary },
     ] = await Promise.all([
@@ -222,16 +233,19 @@ export default function CashTallyPage() {
         .eq('store_id', store.id).eq('entry_date', selectedDate).eq('tally_type', activeMode).maybeSingle(),
       supabase.from('daily_cash_tally').select('total_amount')
         .eq('store_id', store.id).eq('entry_date', selectedDate).eq('tally_type', 'morning').maybeSingle(),
+      supabase.from('daily_cash_tally').select('id')
+        .eq('store_id', store.id).eq('entry_date', selectedDate).eq('tally_type', 'evening').maybeSingle(),
       supabase.from('daily_cash_transactions').select('*, staff_members(name)')
         .eq('store_id', store.id).eq('entry_date', selectedDate).order('created_at', { ascending: false }),
-      supabase.from('daily_sales_summary').select('cash_amount')
+      supabase.from('daily_sales_summary').select('cash_amount, has_summary')
         .eq('store_id', store.id).eq('entry_date', selectedDate).maybeSingle(),
     ]);
 
     setStaffList(staff || []);
     setTransactions((txs as unknown as DailyCashTransaction[]) || []);
     setMorningTotal(morningTally ? Number(morningTally.total_amount) : null);
-    setPosCashSales(salesSummary ? Number(salesSummary.cash_amount) : null);
+    setHasSavedEveningTally(Boolean(eveningTally));
+    setPosCashSales(salesSummary && salesSummary.has_summary !== false ? Number(salesSummary.cash_amount) : null);
 
     if (tally) {
       setHasSavedTally(true);
@@ -271,7 +285,7 @@ export default function CashTallyPage() {
     ? morningTotal + posCashSales - totalExpenses - totalDeposits
     : null;
 
-  const eveningDiff = expectedEveningCash !== null && total > 0
+  const eveningDiff = expectedEveningCash !== null && (hasSavedEveningTally || total > 0)
     ? total - expectedEveningCash
     : null;
 
@@ -280,14 +294,15 @@ export default function CashTallyPage() {
     setTimeout(() => setToast(null), 3000);
   };
 
-  const isSuperAdminOrAdmin = profile?.role === 'super_admin' || profile?.role === 'admin';
+  const isEditor = canEditStore(profile, store?.id);
   const isPastDate = selectedDate < todayDate;
-  const isLockedForStore = (hasSavedTally || isPastDate) && !isSuperAdminOrAdmin;
+  const isTallyLocked = (hasSavedTally || isPastDate) && !isEditor;
+  const isTxLocked = (hasSavedEveningTally || isPastDate) && !isEditor;
 
   const handleSubmit = async () => {
     if (!store) return;
-    if (isLockedForStore) {
-      showToast(isPastDate ? 'Past shift records are locked. Only an Admin can edit them.' : 'Cash count is locked. Only an Admin can edit it.', 'error');
+    if (isTallyLocked) {
+      showToast(isPastDate ? 'Past shift records are locked. Only an Admin can edit them.' : 'Cash count is locked once saved. Only an Admin or Super Admin can adjust it.', 'error');
       return;
     }
     if (!selectedStaff) { showToast('Please select who is counting', 'error'); return; }
@@ -306,18 +321,19 @@ export default function CashTallyPage() {
       };
       NOTES.forEach(d => { payload[d.key] = counts[d.key] || 0; });
 
-      const { error } = await supabase
-        .from('daily_cash_tally')
-        .upsert(payload, { onConflict: 'store_id,entry_date,tally_type' });
+      const { error } = isEditor
+        ? await supabase.from('daily_cash_tally').upsert(payload, { onConflict: 'store_id,entry_date,tally_type' })
+        : await supabase.from('daily_cash_tally').insert(payload);
       if (error) throw error;
       setHasSavedTally(true);
+      if (activeMode === 'evening') setHasSavedEveningTally(true);
       showToast(`${activeMode === 'morning' ? 'Morning' : 'Evening'} cash saved: ₹${total.toLocaleString('en-IN')}`, 'success');
       load();
       loadHistory();
     } catch (err) {
       console.error(err);
       const msg = err instanceof Error ? err.message : (err as { message?: string })?.message || '';
-      showToast(/row-level security/i.test(msg) ? 'This day is closed for changes. Ask your manager to correct it.' : msg || 'Could not save. Please try again.', 'error');
+      showToast(/row-level security/i.test(msg) ? 'Cash count is already saved or closed for changes. Ask an Admin to correct it.' : msg || 'Could not save. Please try again.', 'error');
     } finally {
       setSubmitting(false);
     }
@@ -326,8 +342,8 @@ export default function CashTallyPage() {
   const handleAddTransaction = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!store) return;
-    if (isLockedForStore) {
-      showToast('Transactions for locked days can only be entered by an Admin.', 'error');
+    if (isTxLocked) {
+      showToast('Expenses & deposits are locked once evening cash is saved or on past shifts.', 'error');
       return;
     }
     const amountNum = parseFloat(txAmount);
@@ -367,8 +383,8 @@ export default function CashTallyPage() {
   };
 
   const handleDeleteTransaction = async (id: string) => {
-    if (isLockedForStore) {
-      showToast('Transactions for locked days can only be modified by an Admin.', 'error');
+    if (isTxLocked) {
+      showToast('Transactions are locked once evening cash is saved or on past shifts.', 'error');
       return;
     }
     if (!confirm('Are you sure you want to remove this entry?')) return;
@@ -675,21 +691,21 @@ export default function CashTallyPage() {
                 Counted Drawer Amount: ₹{savedTallyInfo.amount.toLocaleString('en-IN')}
                 {staffList.find(s => s.id === savedTallyInfo.staffId)?.name ? ` · by ${staffList.find(s => s.id === savedTallyInfo.staffId)?.name}` : ''}
               </div>
-              {isLockedForStore && (
+              {isTallyLocked && (
                 <div style={{ fontSize: '0.8rem', color: 'var(--text-secondary)', marginTop: '0.35rem' }}>
-                  🔒 Locked for store editing. {isPastDate ? 'Viewing past shift date. Contact an Admin for adjustments.' : 'If an adjustment is needed, contact an Admin or Super Admin.'}
+                  🔒 Locked once saved. {isPastDate ? 'Viewing past shift date. Contact an Admin for adjustments.' : 'Only an Admin (with edit rights) or Super Admin can adjust saved cash.'}
                 </div>
               )}
             </div>
           )}
 
-          {isPastDate && !hasSavedTally && !isSuperAdminOrAdmin && (
+          {isPastDate && !hasSavedTally && !isEditor && (
             <div style={{ maxWidth: '640px', margin: '0 auto 1.5rem', padding: '0.85rem 1rem', background: 'rgba(255,214,0,0.08)', border: '1px solid rgba(255,214,0,0.3)', borderRadius: '10px', textAlign: 'center', fontSize: '0.88rem', color: 'var(--warning)' }}>
               🔒 <strong>Past Shift Date ({shortDate(selectedDate)}):</strong> No count was recorded. Past shift records are locked for store staff; only an Admin can enter past counts.
             </div>
           )}
 
-          {hasSavedTally && isSuperAdminOrAdmin && (
+          {hasSavedTally && isEditor && (
             <div style={{ maxWidth: '640px', margin: '0 auto 1.5rem', padding: '0.75rem 1rem', background: 'rgba(0,200,83,0.1)', border: '1px solid var(--success)', borderRadius: '8px', textAlign: 'center', fontSize: '0.88rem' }}>
               👑 <strong>Admin Mode:</strong> You have permission to edit and update this saved cash count for {displayDate(selectedDate)}.
             </div>
@@ -701,7 +717,7 @@ export default function CashTallyPage() {
               className={styles.select}
               value={selectedStaff}
               onChange={e => setSelectedStaff(e.target.value)}
-              disabled={isLockedForStore}
+              disabled={isTallyLocked}
             >
               <option value="">Who is counting?</option>
               {staffList.map(s => <option key={s.id} value={s.id}>{s.name}</option>)}
@@ -724,7 +740,7 @@ export default function CashTallyPage() {
                   }}
                   placeholder="0"
                   min="0"
-                  disabled={isLockedForStore}
+                  disabled={isTallyLocked}
                 />
                 <div className={styles.subtotal}>₹{((counts[d.key] || 0) * d.value).toLocaleString('en-IN')}</div>
               </div>
@@ -738,13 +754,13 @@ export default function CashTallyPage() {
           </div>
 
           <div className={styles.submitArea} style={{ maxWidth: '640px', margin: '0 auto 2.5rem' }}>
-            {isLockedForStore ? (
+            {isTallyLocked ? (
               <div style={{ color: 'var(--text-secondary)', fontSize: '0.9rem', textAlign: 'center' }}>
                 Count locked (₹{total.toLocaleString('en-IN')})
               </div>
             ) : (
               <button className={styles.button} onClick={handleSubmit} disabled={submitting}>
-                {submitting ? 'Saving...' : hasSavedTally && isSuperAdminOrAdmin ? `Update ${tab === 'morning' ? 'Morning' : 'Evening'} Cash` : `Save ${tab === 'morning' ? 'Morning' : 'Evening'} Cash`}
+                {submitting ? 'Saving...' : hasSavedTally && isEditor ? `Update ${tab === 'morning' ? 'Morning' : 'Evening'} Cash` : `Save ${tab === 'morning' ? 'Morning' : 'Evening'} Cash`}
               </button>
             )}
           </div>
@@ -765,7 +781,7 @@ export default function CashTallyPage() {
             </div>
 
             {/* Form to add an expense or deposit */}
-            {!isLockedForStore && (
+            {!isTxLocked && (
               <form onSubmit={handleAddTransaction} style={{ display: 'flex', flexDirection: 'column', gap: '0.75rem', background: 'var(--bg-secondary)', padding: '1rem', borderRadius: '8px', marginBottom: '1.25rem' }}>
                 <div style={{ display: 'flex', gap: '0.5rem' }}>
                   <button
@@ -903,7 +919,7 @@ export default function CashTallyPage() {
                       <span style={{ fontWeight: 700, fontSize: '0.95rem', color: t.tx_type === 'expense' ? 'var(--danger)' : 'var(--accent-primary)' }}>
                         ₹{Number(t.amount).toLocaleString('en-IN')}
                       </span>
-                      {!isLockedForStore && (
+                      {!isTxLocked && (
                         <button
                           onClick={() => handleDeleteTransaction(t.id)}
                           title="Remove entry"
@@ -954,7 +970,7 @@ export default function CashTallyPage() {
                 <span>{expectedEveningCash !== null ? `₹${expectedEveningCash.toLocaleString('en-IN')}` : 'Need morning count & POS sales'}</span>
               </div>
 
-              {tab === 'evening' && expectedEveningCash !== null && total > 0 && eveningDiff !== null && (
+              {tab === 'evening' && expectedEveningCash !== null && (hasSavedEveningTally || total > 0) && eveningDiff !== null && (
                 <div
                   style={{
                     marginTop: '0.5rem', padding: '0.75rem', borderRadius: '8px', textAlign: 'center',

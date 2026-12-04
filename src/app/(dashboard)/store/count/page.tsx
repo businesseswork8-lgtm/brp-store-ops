@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import Link from 'next/link';
 import styles from '../store.module.css';
 import { useActiveStore } from '@/lib/hooks/useActiveStore';
@@ -45,12 +45,26 @@ function GeneralCount() {
   const [saving, setSaving] = useState(false);
   const [toast, setToast] = useState<{ message: string; type: 'success' | 'error' } | null>(null);
 
-  const today = istDate();
+  const [today, setToday] = useState(() => istDate());
   const isLateNight = isLateNightShift();
+  const prevStoreIdRef = useRef<string | null>(null);
+  const staffRef = useRef(staff);
+  staffRef.current = staff;
 
   const load = useCallback(async () => {
     if (!store) return;
     setLoading(true);
+    let activeDate = today;
+    if (prevStoreIdRef.current !== store.id) {
+      prevStoreIdRef.current = store.id;
+      activeDate = istDate();
+      setToday(activeDate);
+      setStaff('');
+      staffRef.current = '';
+      setValues({});
+      setBoxes({});
+      setSavedToday(new Set());
+    }
     const [{ data: st }, { data: itemRows }, { data: counts }] = await Promise.all([
       supabase.from('staff_members').select('id, name').eq('store_id', store.id).eq('is_active', true).order('name'),
       supabase.from('items')
@@ -58,7 +72,7 @@ function GeneralCount() {
         .eq('is_active', true).eq('item_categories.brand_id', store.brand_id).order('name'),
       // last ~2 months of counts is enough to work out what's due
       supabase.from('stock_counts').select('item_id, count_date, quantity, unopened_boxes, open_box_gross')
-        .eq('store_id', store.id).gte('count_date', addDays(today, -62)).order('count_date', { ascending: false }).limit(5000),
+        .eq('store_id', store.id).gte('count_date', addDays(activeDate, -62)).order('count_date', { ascending: false }).limit(5000),
     ]);
     const list = ((itemRows || []) as unknown as Item[])
       .map(i => ({ ...i, tare_grams: Number(i.tare_grams) || 0 }));
@@ -68,7 +82,7 @@ function GeneralCount() {
     const done = new Set<string>();
     (counts || []).forEach(c => {
       if (!last[c.item_id]) last[c.item_id] = c.count_date;
-      if (c.count_date === today) {
+      if (c.count_date === activeDate) {
         const it = list.find(i => i.id === c.item_id);
         if (it && isBox(it)) {
           bx[c.item_id] = { unopened: String(c.unopened_boxes ?? 0), openGross: Number(c.open_box_gross) > 0 ? String(c.open_box_gross) : '' };
@@ -97,16 +111,45 @@ function GeneralCount() {
     (!search.trim() || i.name.toLowerCase().includes(search.trim().toLowerCase())));
 
   const autoSaveSingle = async (item: Item, val?: string, boxVal?: BoxEntry) => {
-    if (!store || !staff) return;
+    if (!store) return;
     const v = val !== undefined ? val : values[item.id] ?? '';
     const b = boxVal !== undefined ? boxVal : boxes[item.id] || { unopened: '', openGross: '' };
     const hasData = isBox(item) ? !boxEntryEmpty(b) : v.trim() !== '';
-    if (!hasData) return;
+
+    if (!hasData) {
+      if (savedToday.has(item.id)) {
+        const { error } = await supabase
+          .from('stock_counts')
+          .delete()
+          .eq('store_id', store.id)
+          .eq('item_id', item.id)
+          .eq('count_date', today);
+        if (error) {
+          showToast(`Could not clear ${item.name}: ${error.message}`, 'error');
+        } else {
+          setSavedToday(prev => {
+            const next = new Set(prev);
+            next.delete(item.id);
+            return next;
+          });
+        }
+      }
+      return;
+    }
+
+    if (!staffRef.current) {
+      showToast('Select who is counting at the top first', 'error');
+      return;
+    }
 
     if (isBox(item)) {
       const r = boxNet({ name: item.name, tare_grams: item.tare_grams, full_box_grams: item.full_box_grams }, b);
-      if (r.error || r.grams === null) return;
+      if (r.error || r.grams === null) {
+        if (r.error) showToast(r.error, 'error');
+        return;
+      }
     } else if (isNaN(Number(v)) || Number(v) < 0) {
+      showToast(`Check the number for ${item.name}`, 'error');
       return;
     }
 
@@ -118,18 +161,26 @@ function GeneralCount() {
           ? {
               quantity: boxNet({ name: item.name, tare_grams: item.tare_grams, full_box_grams: item.full_box_grams }, b).grams ?? 0,
               unopened_boxes: Number(b.unopened) || 0,
-              open_box_gross: Number(b.openGross) || 0,
+              open_box_gross: boxNet({ name: item.name, tare_grams: item.tare_grams, full_box_grams: item.full_box_grams }, b).grossGrams ?? (Number(b.openGross) || 0),
             }
           : { quantity: fromDisplay(Number(v), item.rista_unit, item.uom) }),
         kind: fullCount ? 'audit' : 'count',
-        staff_member_id: staff, submitted_by_profile_id: user?.id,
+        staff_member_id: staffRef.current, submitted_by_profile_id: user?.id,
       }, { onConflict: 'store_id,item_id,count_date' });
 
-      if (!error) {
+      if (error) {
+        showToast(
+          /row-level security/i.test(error.message)
+            ? 'This day is closed for changes. Ask your manager.'
+            : `Could not save ${item.name}: ${error.message}`,
+          'error'
+        );
+      } else {
         setSavedToday(prev => new Set([...prev, item.id]));
       }
     } catch (e) {
       console.error(e);
+      showToast(`Could not save ${item.name}`, 'error');
     }
   };
 
@@ -158,7 +209,7 @@ function GeneralCount() {
         ? {
             quantity: boxNet({ name: i.name, tare_grams: i.tare_grams, full_box_grams: i.full_box_grams }, boxes[i.id]).grams ?? 0,
             unopened_boxes: Number(boxes[i.id].unopened) || 0,
-            open_box_gross: Number(boxes[i.id].openGross) || 0,
+            open_box_gross: boxNet({ name: i.name, tare_grams: i.tare_grams, full_box_grams: i.full_box_grams }, boxes[i.id]).grossGrams ?? (Number(boxes[i.id].openGross) || 0),
           }
         : { quantity: fromDisplay(Number(values[i.id]), i.rista_unit, i.uom) }),
       kind: fullCount ? 'audit' : 'count',
@@ -252,9 +303,9 @@ function GeneralCount() {
                             onWheel={e => e.currentTarget.blur()}
                             onKeyDown={e => { if (e.key === 'ArrowUp' || e.key === 'ArrowDown') e.preventDefault(); }}
                             onBlur={() => autoSaveSingle(i, undefined, b)} />
-                          <input type="number" inputMode="decimal" min="0" className={styles.input}
-                            value={b.openGross} placeholder="Open box on scale (g)" aria-label={`${i.name} open box weight`}
-                            onChange={e => set('openGross', e.target.value.replace(/[^0-9]/g, ''))}
+                          <input type="number" inputMode="decimal" min="0" step="any" className={styles.input}
+                            value={b.openGross} placeholder="Open box on scale (g or kg)" aria-label={`${i.name} open box weight`}
+                            onChange={e => set('openGross', e.target.value.replace(/[^0-9.]/g, ''))}
                             onWheel={e => e.currentTarget.blur()}
                             onKeyDown={e => { if (e.key === 'ArrowUp' || e.key === 'ArrowDown') e.preventDefault(); }}
                             onBlur={() => autoSaveSingle(i, undefined, b)} />
@@ -270,7 +321,7 @@ function GeneralCount() {
                       onChange={e => setValues(v => ({ ...v, [i.id]: e.target.value }))}
                       onWheel={e => e.currentTarget.blur()}
                       onKeyDown={e => { if (e.key === 'ArrowUp' || e.key === 'ArrowDown') e.preventDefault(); }}
-                      onBlur={() => autoSaveSingle(i, values[i.id])} />
+                      onBlur={e => autoSaveSingle(i, e.currentTarget.value)} />
                   )}
                   {!lastCount[i.id] && <div style={{ fontSize: '0.8rem', color: 'var(--warning)' }}>First count for this item</div>}
                 </div>

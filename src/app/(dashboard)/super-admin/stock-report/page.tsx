@@ -159,10 +159,10 @@ function GeneralStockReport() {
       supabase.rpc('stock_variance_report', {
         p_store_id: store.id, p_from: mode === 'range' ? from : null, p_to: to,
       }),
-      supabase.from('stock_counts').select('item_id, created_at').eq('store_id', store.id).eq('entry_date', to),
-      supabase.from('stock_counts').select('entry_date, created_at').eq('store_id', store.id).lt('entry_date', to).order('entry_date', { ascending: false }).limit(20),
+      supabase.from('stock_counts').select('item_id, created_at').eq('store_id', store.id).eq('count_date', to),
+      supabase.from('stock_counts').select('count_date, created_at').eq('store_id', store.id).lt('count_date', to).order('count_date', { ascending: false }).limit(20),
       supabase.from('daily_sales_summary').select('has_summary, net_sales, created_at').eq('store_id', store.id).eq('entry_date', to).maybeSingle(),
-      supabase.from('rista_consumption_uploads').select('date_from, date_to, uploaded_at').eq('store_id', store.id).lte('date_from', to).gte('date_to', to),
+      supabase.from('rista_consumption_uploads').select('date_from, date_to, created_at').eq('store_id', store.id).lte('date_from', to).gte('date_to', to),
     ]);
 
     if (e) {
@@ -181,13 +181,13 @@ function GeneralStockReport() {
       return !acc || (c.created_at && c.created_at > acc) ? c.created_at : acc;
     }, null);
 
-    const prevDate = prevCounts && prevCounts.length > 0 ? (prevCounts[0] as any).entry_date : null;
+    const prevDate = prevCounts && prevCounts.length > 0 ? (prevCounts[0] as any).count_date : null;
     const prevTime = prevCounts && prevCounts.length > 0
-      ? (prevCounts as any[]).filter(c => c.entry_date === prevDate).reduce<string | null>((acc, c) => !acc || (c.created_at && c.created_at > acc) ? c.created_at : acc, null)
+      ? (prevCounts as any[]).filter(c => c.count_date === prevDate).reduce<string | null>((acc, c) => !acc || (c.created_at && c.created_at > acc) ? c.created_at : acc, null)
       : null;
 
     const latestUsageTime = (usageRows || []).reduce<string | null>((acc, u: any) => {
-      return !acc || (u.uploaded_at && u.uploaded_at > acc) ? u.uploaded_at : acc;
+      return !acc || (u.created_at && u.created_at > acc) ? u.created_at : acc;
     }, null);
 
     setShiftMeta({

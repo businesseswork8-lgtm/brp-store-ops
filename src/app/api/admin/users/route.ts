@@ -69,7 +69,7 @@ export async function POST(request: NextRequest) {
   return NextResponse.json({ id: created.user.id })
 }
 
-/** Turn a login on/off. Body: { id, is_active } */
+/** Turn a login on/off or change password. Body: { id, is_active } | { id, password } */
 export async function PATCH(request: NextRequest) {
   const me = await requireSuperAdmin()
   if (!me) return NextResponse.json({ error: 'Only a Super Admin can change logins.' }, { status: 403 })
@@ -77,12 +77,16 @@ export async function PATCH(request: NextRequest) {
   const body = await request.json().catch(() => null)
   const id = String(body?.id || '')
   if (!id) return NextResponse.json({ error: 'Missing user id.' }, { status: 400 })
-  const admin = createAdminClient()
+
+  let admin
+  try { admin = createAdminClient() } catch (e) {
+    return NextResponse.json({ error: (e as Error).message }, { status: 500 })
+  }
 
   // Set a new password for a login (no email needed)
   if (typeof body?.password === 'string') {
     const password = body.password
-    if (password.length < 6) return NextResponse.json({ error: 'Password must be at least 6 characters.' }, { status: 400 })
+    if (password.length < 8) return NextResponse.json({ error: 'Password must be at least 8 characters.' }, { status: 400 })
     const { error } = await admin.auth.admin.updateUserById(id, { password })
     if (error) return NextResponse.json({ error: error.message }, { status: 500 })
     return NextResponse.json({ ok: true })
@@ -96,9 +100,12 @@ export async function PATCH(request: NextRequest) {
   const { error: profErr } = await admin.from('profiles').update({ is_active: isActive }).eq('id', id)
   if (profErr) return NextResponse.json({ error: profErr.message }, { status: 500 })
 
-  // Block sign-in at the auth level too
+  // Block sign-in at the auth level too; roll back profile if auth update fails
   const { error: authErr } = await admin.auth.admin.updateUserById(id, { ban_duration: isActive ? 'none' : '876000h' })
-  if (authErr) return NextResponse.json({ error: authErr.message }, { status: 500 })
+  if (authErr) {
+    await admin.from('profiles').update({ is_active: !isActive }).eq('id', id)
+    return NextResponse.json({ error: authErr.message }, { status: 500 })
+  }
 
   return NextResponse.json({ ok: true })
 }

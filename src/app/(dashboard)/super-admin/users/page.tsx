@@ -4,10 +4,20 @@ import React, { useState, useEffect } from 'react';
 import { createClient } from '@/lib/supabase/client';
 import styles from './users.module.css';
 
-interface Store {
+interface Brand {
   id: string;
   name: string;
   code: string;
+}
+
+interface Store {
+  id: string;
+  brand_id: string;
+  name: string;
+  code: string;
+  location: string | null;
+  rista_branch_name: string | null;
+  is_active: boolean;
   brands?: { name: string };
 }
 
@@ -35,7 +45,8 @@ export default function UserAndStaffManagementPage() {
   const [supabase] = useState(() => createClient());
   const [myId, setMyId] = useState<string | null>(null);
 
-  const [activeTab, setActiveTab] = useState<'staff' | 'users'>('staff');
+  const [activeTab, setActiveTab] = useState<'staff' | 'users' | 'stores'>('staff');
+  const [brands, setBrands] = useState<Brand[]>([]);
   const [stores, setStores] = useState<Store[]>([]);
   const [staffList, setStaffList] = useState<StaffMember[]>([]);
   const [userProfiles, setUserProfiles] = useState<UserProfile[]>([]);
@@ -81,6 +92,25 @@ export default function UserAndStaffManagementPage() {
     can_edit: false,
   });
 
+  // Store Add / Edit State
+  const [isAddingStore, setIsAddingStore] = useState(false);
+  const [newStore, setNewStore] = useState({
+    brand_id: '',
+    name: '',
+    code: '',
+    location: '',
+    rista_branch_name: '',
+  });
+  const [editingStoreId, setEditingStoreId] = useState<string | null>(null);
+  const [editStoreForm, setEditStoreForm] = useState({
+    brand_id: '',
+    name: '',
+    code: '',
+    location: '',
+    rista_branch_name: '',
+    is_active: true,
+  });
+
   useEffect(() => {
     fetchData();
   }, []);
@@ -90,14 +120,21 @@ export default function UserAndStaffManagementPage() {
     const { data: { user } } = await supabase.auth.getUser();
     setMyId(user?.id || null);
 
-    const [storesRes, staffRes, profilesRes] = await Promise.all([
-      supabase.from('stores').select('id, name, code, brands(name)').order('name'),
+    const [brandsRes, storesRes, staffRes, profilesRes] = await Promise.all([
+      supabase.from('brands').select('id, name, code').order('name'),
+      supabase.from('stores').select('id, brand_id, name, code, location, rista_branch_name, is_active, brands(name)').order('name'),
       supabase.from('staff_members').select('*, stores(name, code)').order('name'),
       supabase.from('profiles').select('*').order('created_at', { ascending: false }),
     ]);
 
+    if (brandsRes.data) {
+      setBrands(brandsRes.data as Brand[]);
+      if (brandsRes.data.length > 0 && !newStore.brand_id) {
+        setNewStore(prev => ({ ...prev, brand_id: prev.brand_id || brandsRes.data[0].id }));
+      }
+    }
     if (storesRes.data) {
-      setStores(storesRes.data as any);
+      setStores(storesRes.data as unknown as Store[]);
       if (storesRes.data.length > 0 && !newStaff.store_id) {
         setNewStaff(prev => ({ ...prev, store_id: storesRes.data[0].id }));
       }
@@ -196,9 +233,9 @@ export default function UserAndStaffManagementPage() {
   }
 
   async function handleSetPassword(user: UserProfile) {
-    const password = prompt(`New password for ${user.full_name || user.email} (at least 6 characters):`);
+    const password = prompt(`New password for ${user.full_name || user.email} (at least 8 characters):`);
     if (password === null) return;
-    if (password.length < 6) { alert('Password must be at least 6 characters.'); return; }
+    if (password.length < 8) { alert('Password must be at least 8 characters.'); return; }
     const res = await fetch('/api/admin/users', {
       method: 'PATCH',
       headers: { 'Content-Type': 'application/json' },
@@ -262,6 +299,70 @@ export default function UserAndStaffManagementPage() {
     });
   }
 
+  // --- STORE HANDLERS ---
+  async function handleCreateStore(e: React.FormEvent) {
+    e.preventDefault();
+    const name = newStore.name.trim();
+    const code = newStore.code.trim().toUpperCase();
+    const ristaBranch = newStore.rista_branch_name.trim() || null;
+    if (!newStore.brand_id || !name || !code) {
+      alert('Brand, store name, and store code are required.');
+      return;
+    }
+    const { error } = await supabase.from('stores').insert({
+      brand_id: newStore.brand_id,
+      name,
+      code,
+      location: newStore.location.trim() || null,
+      rista_branch_name: ristaBranch,
+      is_active: true,
+    });
+    if (error) {
+      alert('Could not create store: ' + error.message);
+      return;
+    }
+    setIsAddingStore(false);
+    setNewStore(prev => ({ ...prev, name: '', code: '', location: '', rista_branch_name: '' }));
+    window.dispatchEvent(new Event('storeChange'));
+    fetchData();
+  }
+
+  async function handleSaveStoreEdit(storeId: string) {
+    const name = editStoreForm.name.trim();
+    const code = editStoreForm.code.trim().toUpperCase();
+    if (!editStoreForm.brand_id || !name || !code) {
+      alert('Brand, store name, and store code are required.');
+      return;
+    }
+    const { error } = await supabase.from('stores').update({
+      brand_id: editStoreForm.brand_id,
+      name,
+      code,
+      location: editStoreForm.location.trim() || null,
+      rista_branch_name: editStoreForm.rista_branch_name.trim() || null,
+      is_active: editStoreForm.is_active,
+    }).eq('id', storeId);
+    if (error) {
+      alert('Could not update store: ' + error.message);
+      return;
+    }
+    setEditingStoreId(null);
+    window.dispatchEvent(new Event('storeChange'));
+    fetchData();
+  }
+
+  async function handleToggleStoreActive(store: Store) {
+    const nextActive = !store.is_active;
+    if (!nextActive && !confirm(`Pause "${store.name}"? Store staff will lose access until activated again.`)) return;
+    const { error } = await supabase.from('stores').update({ is_active: nextActive }).eq('id', store.id);
+    if (error) {
+      alert('Could not update store status: ' + error.message);
+      return;
+    }
+    window.dispatchEvent(new Event('storeChange'));
+    fetchData();
+  }
+
   const filteredStaff = staffList.filter(s => {
     const matchesSearch = s.name.toLowerCase().includes(search.toLowerCase());
     const matchesStore = selectedStoreFilter === 'all' || s.store_id === selectedStoreFilter;
@@ -274,13 +375,21 @@ export default function UserAndStaffManagementPage() {
     return matchesSearch;
   });
 
+  const filteredStores = stores.filter(s => {
+    const q = search.trim().toLowerCase();
+    if (!q) return true;
+    return [s.name, s.code, s.location, s.rista_branch_name, s.brands?.name]
+      .filter(Boolean)
+      .some(v => String(v).toLowerCase().includes(q));
+  });
+
   return (
     <div className={styles.container}>
       <div className={styles.header}>
         <div>
           <h1 className={styles.title}>User & Store Staff Management Console</h1>
           <p style={{ color: 'var(--text-secondary)' }}>
-            Manage store staff roster for shift logging, and register system login accounts for Store, Admin, and Super Admin accounts
+            Manage store staff roster, register system login accounts, and configure stores and Rista branch mappings
           </p>
         </div>
         <div>
@@ -288,16 +397,20 @@ export default function UserAndStaffManagementPage() {
             <button className={styles.primaryButton} onClick={() => setIsAddingStaff(!isAddingStaff)}>
               {isAddingStaff ? 'Cancel' : '+ Add Store Staff Member'}
             </button>
-          ) : (
+          ) : activeTab === 'users' ? (
             <button className={styles.primaryButton} onClick={() => setIsAddingUser(!isAddingUser)}>
               {isAddingUser ? 'Cancel' : '+ Register System User Account'}
+            </button>
+          ) : (
+            <button className={styles.primaryButton} onClick={() => setIsAddingStore(!isAddingStore)}>
+              {isAddingStore ? 'Cancel' : '+ Add Store'}
             </button>
           )}
         </div>
       </div>
 
       {/* Tab Controls */}
-      <div style={{ display: 'flex', gap: '1rem', borderBottom: '1px solid var(--border-color)', marginBottom: '1.5rem' }}>
+      <div style={{ display: 'flex', gap: '1rem', borderBottom: '1px solid var(--border-color)', marginBottom: '1.5rem', flexWrap: 'wrap' }}>
         <button
           style={{
             padding: '0.75rem 1.5rem',
@@ -329,6 +442,22 @@ export default function UserAndStaffManagementPage() {
         >
           🔐 Login Profiles & Permissions ({userProfiles.length})
         </button>
+
+        <button
+          style={{
+            padding: '0.75rem 1.5rem',
+            background: 'none',
+            border: 'none',
+            borderBottom: activeTab === 'stores' ? '3px solid var(--accent-primary)' : '3px solid transparent',
+            color: activeTab === 'stores' ? 'var(--accent-primary)' : 'var(--text-secondary)',
+            fontWeight: 600,
+            fontSize: '1rem',
+            cursor: 'pointer',
+          }}
+          onClick={() => setActiveTab('stores')}
+        >
+          🏬 Stores ({stores.length})
+        </button>
       </div>
 
       {/* --- TAB 1: STORE STAFF MEMBERS --- */}
@@ -358,7 +487,7 @@ export default function UserAndStaffManagementPage() {
                     style={{ width: '100%', padding: '0.75rem', borderRadius: '8px', background: 'var(--bg-secondary)', border: '1px solid var(--border-color)', color: 'var(--text-primary)' }}
                   >
                     {stores.map(s => (
-                      <option key={s.id} value={s.id}>{s.name} ({s.code})</option>
+                      <option key={s.id} value={s.id}>{s.name} ({s.code}){!s.is_active ? ' (Paused)' : ''}</option>
                     ))}
                   </select>
                 </div>
@@ -387,7 +516,7 @@ export default function UserAndStaffManagementPage() {
             >
               <option value="all">All Stores</option>
               {stores.map(s => (
-                <option key={s.id} value={s.id}>{s.name}</option>
+                <option key={s.id} value={s.id}>{s.name}{!s.is_active ? ' (Paused)' : ''}</option>
               ))}
             </select>
           </div>
@@ -436,7 +565,7 @@ export default function UserAndStaffManagementPage() {
                               style={{ padding: '0.4rem', borderRadius: '6px', border: '1px solid var(--border-color)', background: 'var(--bg-secondary)', color: 'var(--text-primary)' }}
                             >
                               {stores.map(s => (
-                                <option key={s.id} value={s.id}>{s.name}</option>
+                                <option key={s.id} value={s.id}>{s.name}{!s.is_active ? ' (Paused)' : ''}</option>
                               ))}
                             </select>
                           ) : (
@@ -533,7 +662,8 @@ export default function UserAndStaffManagementPage() {
                     <input
                       type={showNewUserPassword ? 'text' : 'password'}
                       required
-                      placeholder="••••••••"
+                      minLength={8}
+                      placeholder="At least 8 characters"
                       value={newUser.password}
                       onChange={e => setNewUser({ ...newUser, password: e.target.value })}
                       style={{ width: '100%', padding: '0.75rem', paddingRight: '2.5rem', borderRadius: '8px', background: 'var(--bg-secondary)', border: '1px solid var(--border-color)', color: 'var(--text-primary)' }}
@@ -596,21 +726,26 @@ export default function UserAndStaffManagementPage() {
                           });
                         }}
                       />
-                      {store.name}
+                      {store.name}{!store.is_active ? ' (Paused)' : ''}
                     </label>
                   ))}
                 </div>
               </div>
 
               {newUser.role === 'admin' && (
-                <label style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', marginTop: '1rem', cursor: 'pointer' }}>
-                  <input
-                    type="checkbox"
-                    checked={newUser.can_edit}
-                    onChange={e => setNewUser({ ...newUser, can_edit: e.target.checked })}
-                  />
-                  Allowed to edit store entries
-                </label>
+                <>
+                  <p style={{ fontSize: '0.85rem', color: 'var(--text-secondary)', marginTop: '0.75rem', marginBottom: 0 }}>
+                    Leave unticked for access to ALL stores, or tick specific stores to restrict this Admin.
+                  </p>
+                  <label style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', marginTop: '0.75rem', cursor: 'pointer' }}>
+                    <input
+                      type="checkbox"
+                      checked={newUser.can_edit}
+                      onChange={e => setNewUser({ ...newUser, can_edit: e.target.checked })}
+                    />
+                    Allowed to edit store entries
+                  </label>
+                </>
               )}
               {newUser.role === 'store' && (
                 <p style={{ fontSize: '0.85rem', color: 'var(--text-secondary)', marginTop: '0.75rem' }}>
@@ -697,16 +832,21 @@ export default function UserAndStaffManagementPage() {
                                     checked={editUserForm.store_access.includes(store.id)}
                                     onChange={() => handleUserStoreAccessToggle(store.id)}
                                   />
-                                  {store.name}
+                                  {store.name}{!store.is_active ? ' (Paused)' : ''}
                                 </label>
                               ))}
+                              {editUserForm.role === 'admin' && (
+                                <span style={{ fontSize: '0.75rem', color: 'var(--text-secondary)', marginTop: '0.25rem' }}>
+                                  Leave unticked for access to ALL stores, or tick specific stores to restrict this Admin.
+                                </span>
+                              )}
                             </div>
                           ) : (
                             <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.25rem' }}>
                               {user.store_access && user.store_access.length > 0 ? (
                                 user.store_access.map(sId => {
                                   const st = stores.find(s => s.id === sId);
-                                  return <span key={sId} className={styles.storeBadge}>{st ? st.name : sId}</span>;
+                                  return <span key={sId} className={styles.storeBadge}>{st ? `${st.name}${!st.is_active ? ' (Paused)' : ''}` : sId}</span>;
                                 })
                               ) : (
                                 <span className={styles.storeBadge}>{user.role === 'store' ? '⚠ No store linked' : 'All stores'}</span>
@@ -754,6 +894,234 @@ export default function UserAndStaffManagementPage() {
                       </tr>
                     );
                   })}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </>
+      )}
+
+      {/* --- TAB 3: STORES --- */}
+      {activeTab === 'stores' && (
+        <>
+          {isAddingStore && (
+            <form className={styles.card} onSubmit={handleCreateStore} style={{ marginBottom: '1.5rem' }}>
+              <h3 style={{ margin: '0 0 1rem 0' }}>Add New Store</h3>
+              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(210px, 1fr))', gap: '1rem' }}>
+                <div>
+                  <label style={{ display: 'block', fontSize: '0.85rem', marginBottom: '0.3rem' }}>Brand *</label>
+                  <select
+                    required
+                    value={newStore.brand_id}
+                    onChange={e => setNewStore({ ...newStore, brand_id: e.target.value })}
+                    style={{ width: '100%', padding: '0.75rem', borderRadius: '8px', background: 'var(--bg-secondary)', border: '1px solid var(--border-color)', color: 'var(--text-primary)' }}
+                  >
+                    {brands.map(b => (
+                      <option key={b.id} value={b.id}>{b.name} ({b.code})</option>
+                    ))}
+                  </select>
+                </div>
+
+                <div>
+                  <label style={{ display: 'block', fontSize: '0.85rem', marginBottom: '0.3rem' }}>Store Name *</label>
+                  <input
+                    type="text"
+                    required
+                    placeholder="e.g. BR Kandivali East"
+                    value={newStore.name}
+                    onChange={e => setNewStore({ ...newStore, name: e.target.value })}
+                    style={{ width: '100%', padding: '0.75rem', borderRadius: '8px', background: 'var(--bg-secondary)', border: '1px solid var(--border-color)', color: 'var(--text-primary)' }}
+                  />
+                </div>
+
+                <div>
+                  <label style={{ display: 'block', fontSize: '0.85rem', marginBottom: '0.3rem' }}>Store Code *</label>
+                  <input
+                    type="text"
+                    required
+                    placeholder="e.g. BR-KND"
+                    value={newStore.code}
+                    onChange={e => setNewStore({ ...newStore, code: e.target.value })}
+                    style={{ width: '100%', padding: '0.75rem', borderRadius: '8px', background: 'var(--bg-secondary)', border: '1px solid var(--border-color)', color: 'var(--text-primary)' }}
+                  />
+                </div>
+
+                <div>
+                  <label style={{ display: 'block', fontSize: '0.85rem', marginBottom: '0.3rem' }}>Location</label>
+                  <input
+                    type="text"
+                    placeholder="e.g. Mumbai"
+                    value={newStore.location}
+                    onChange={e => setNewStore({ ...newStore, location: e.target.value })}
+                    style={{ width: '100%', padding: '0.75rem', borderRadius: '8px', background: 'var(--bg-secondary)', border: '1px solid var(--border-color)', color: 'var(--text-primary)' }}
+                  />
+                </div>
+
+                <div>
+                  <label style={{ display: 'block', fontSize: '0.85rem', marginBottom: '0.3rem' }}>Rista Branch Name</label>
+                  <input
+                    type="text"
+                    placeholder="Exact branch string in Rista CSV"
+                    value={newStore.rista_branch_name}
+                    onChange={e => setNewStore({ ...newStore, rista_branch_name: e.target.value })}
+                    style={{ width: '100%', padding: '0.75rem', borderRadius: '8px', background: 'var(--bg-secondary)', border: '1px solid var(--border-color)', color: 'var(--text-primary)' }}
+                  />
+                </div>
+              </div>
+
+              <button type="submit" className={styles.primaryButton} style={{ marginTop: '1.25rem' }}>
+                Save Store
+              </button>
+            </form>
+          )}
+
+          {/* Filter Bar */}
+          <div className={styles.filterBar} style={{ marginBottom: '1.5rem', display: 'flex', gap: '1rem', flexWrap: 'wrap' }}>
+            <input
+              type="text"
+              placeholder="Search stores by name, code, location, or Rista branch..."
+              value={search}
+              onChange={e => setSearch(e.target.value)}
+              className={styles.searchInput}
+              style={{ flex: 1 }}
+            />
+          </div>
+
+          {loading ? (
+            <div style={{ padding: '3rem', textAlign: 'center', color: 'var(--text-secondary)' }}>Loading stores...</div>
+          ) : (
+            <div className={styles.tableContainer}>
+              <table className={styles.table}>
+                <thead>
+                  <tr>
+                    <th>Brand</th>
+                    <th>Store Name</th>
+                    <th>Code</th>
+                    <th>Location</th>
+                    <th>Rista Branch Name</th>
+                    <th>Status</th>
+                    <th>Actions</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {filteredStores.length === 0 ? (
+                    <tr>
+                      <td colSpan={7} style={{ textAlign: 'center', padding: '2rem', color: 'var(--text-secondary)' }}>
+                        No stores found.
+                      </td>
+                    </tr>
+                  ) : (
+                    filteredStores.map(store => {
+                      const isEditing = editingStoreId === store.id;
+                      return (
+                        <tr key={store.id}>
+                          <td>
+                            {isEditing ? (
+                              <select
+                                value={editStoreForm.brand_id}
+                                onChange={e => setEditStoreForm({ ...editStoreForm, brand_id: e.target.value })}
+                                style={{ padding: '0.4rem', borderRadius: '6px', border: '1px solid var(--border-color)', background: 'var(--bg-secondary)', color: 'var(--text-primary)' }}
+                              >
+                                {brands.map(b => (
+                                  <option key={b.id} value={b.id}>{b.name}</option>
+                                ))}
+                              </select>
+                            ) : (
+                              <span className={styles.storeBadge}>{store.brands?.name || '—'}</span>
+                            )}
+                          </td>
+                          <td style={{ fontWeight: 600 }}>
+                            {isEditing ? (
+                              <input
+                                type="text"
+                                value={editStoreForm.name}
+                                onChange={e => setEditStoreForm({ ...editStoreForm, name: e.target.value })}
+                                style={{ padding: '0.4rem', borderRadius: '6px', border: '1px solid var(--border-color)', background: 'var(--bg-secondary)', color: 'var(--text-primary)' }}
+                              />
+                            ) : (
+                              store.name
+                            )}
+                          </td>
+                          <td>
+                            {isEditing ? (
+                              <input
+                                type="text"
+                                value={editStoreForm.code}
+                                onChange={e => setEditStoreForm({ ...editStoreForm, code: e.target.value })}
+                                style={{ width: '90px', padding: '0.4rem', borderRadius: '6px', border: '1px solid var(--border-color)', background: 'var(--bg-secondary)', color: 'var(--text-primary)' }}
+                              />
+                            ) : (
+                              store.code
+                            )}
+                          </td>
+                          <td>
+                            {isEditing ? (
+                              <input
+                                type="text"
+                                value={editStoreForm.location}
+                                onChange={e => setEditStoreForm({ ...editStoreForm, location: e.target.value })}
+                                style={{ padding: '0.4rem', borderRadius: '6px', border: '1px solid var(--border-color)', background: 'var(--bg-secondary)', color: 'var(--text-primary)' }}
+                              />
+                            ) : (
+                              store.location || '—'
+                            )}
+                          </td>
+                          <td>
+                            {isEditing ? (
+                              <input
+                                type="text"
+                                value={editStoreForm.rista_branch_name}
+                                onChange={e => setEditStoreForm({ ...editStoreForm, rista_branch_name: e.target.value })}
+                                placeholder="Exact branch name in Rista CSV"
+                                style={{ padding: '0.4rem', borderRadius: '6px', border: '1px solid var(--border-color)', background: 'var(--bg-secondary)', color: 'var(--text-primary)' }}
+                              />
+                            ) : (
+                              store.rista_branch_name || <span style={{ color: 'var(--text-secondary)' }}>—</span>
+                            )}
+                          </td>
+                          <td>
+                            <span className={store.is_active ? styles.roleSuperAdmin : styles.roleStore}>
+                              {store.is_active ? '✓ Active' : 'Paused'}
+                            </span>
+                          </td>
+                          <td>
+                            {isEditing ? (
+                              <div style={{ display: 'flex', gap: '0.5rem' }}>
+                                <button className={styles.btn} onClick={() => handleSaveStoreEdit(store.id)}>
+                                  Save
+                                </button>
+                                <button className={styles.btnSecondary} onClick={() => setEditingStoreId(null)}>
+                                  Cancel
+                                </button>
+                              </div>
+                            ) : (
+                              <div style={{ display: 'flex', gap: '0.5rem' }}>
+                                <button
+                                  className={styles.btnSecondary}
+                                  onClick={() => {
+                                    setEditingStoreId(store.id);
+                                    setEditStoreForm({
+                                      brand_id: store.brand_id,
+                                      name: store.name,
+                                      code: store.code,
+                                      location: store.location || '',
+                                      rista_branch_name: store.rista_branch_name || '',
+                                      is_active: store.is_active,
+                                    });
+                                  }}
+                                >
+                                  Edit
+                                </button>
+                                <button className={styles.btnSecondary} onClick={() => handleToggleStoreActive(store)}>
+                                  {store.is_active ? 'Pause' : 'Activate'}
+                                </button>
+                              </div>
+                            )}
+                          </td>
+                        </tr>
+                      );
+                    })
+                  )}
                 </tbody>
               </table>
             </div>

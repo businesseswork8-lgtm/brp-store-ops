@@ -1,6 +1,8 @@
 @import url('https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&display=swap');
 
 :root {
+  color-scheme: dark;
+
   /* Brand Colors */
   --brand-99-pancakes: #ff6b35;
   --brand-99-pancakes-light: #ff8c42;
@@ -754,6 +756,9 @@ textarea.form-control {
   html, body {
     background: #fff !important;
     color: #000 !important;
+  }
+  aside, header {
+    display: none !important;
   }
   .dashboard-main-content {
     margin-left: 0 !important;

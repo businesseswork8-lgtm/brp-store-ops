@@ -2,9 +2,21 @@
 
 import React, { useCallback, useEffect, useState } from 'react';
 import Link from 'next/link';
-import { useActiveStore } from '@/lib/hooks/useActiveStore';
+import { canEditStore, useActiveStore } from '@/lib/hooks/useActiveStore';
 import { istDate, addDays, displayDate, shortDate, formatDateTime, isLateNightShift } from '@/lib/dates';
-import { BR_STATUS, BRReportRow, BRPeriodReportRow, boxesLabel, grams, signedGrams, toReportRows, repairLateNightBRCounts } from '@/lib/br';
+import {
+  BR_STATUS,
+  BRReportRow,
+  BRPeriodReportRow,
+  boxesLabel,
+  computeBRAllowance,
+  computeBRItemStockValue,
+  grams,
+  isRollCakeItem,
+  repairLateNightBRCounts,
+  signedGrams,
+  toReportRows,
+} from '@/lib/br';
 import { EMPTY_BOX_GRAMS, FULL_BOX_GRAMS } from '@/lib/icecream';
 import styles from '../super-admin.module.css';
 
@@ -19,6 +31,10 @@ type InventoryItem = {
   item_id: string;
   name: string;
   range_name: string;
+  bulk_price: number;
+  rate: number | null;
+  full_box_grams: number | null;
+  tare_grams: number;
   unopened_boxes: number;
   open_box_gross: number;
   net_grams: number;
@@ -34,6 +50,7 @@ type CountRecord = {
   unopened_boxes: number;
   open_box_gross: number;
   grams: number;
+  staff_member_id?: string | null;
   created_at: string;
   updated_at: string;
   staff_members?: { name: string } | null;
@@ -95,7 +112,7 @@ async function fetchAllFlavourCounts(
   for (let offset = 0; offset < 10000; offset += pageSize) {
     const { data, error } = await supabase
       .from('br_flavour_counts')
-      .select('item_id, count_date, session, unopened_boxes, open_box_gross, grams, created_at, updated_at, staff_members(name)')
+      .select('item_id, count_date, session, unopened_boxes, open_box_gross, grams, staff_member_id, created_at, updated_at, staff_members(name)')
       .eq('store_id', storeId)
       .gte('count_date', fromDate)
       .lte('count_date', toDate)
@@ -169,7 +186,8 @@ export function BRReport() {
   const [searchQuery, setSearchQuery] = useState('');
   const [invSearch, setInvSearch] = useState('');
 
-  const [countsForDate, setCountsForDate] = useState<Record<string, Record<'opening' | 'closing', { unopened_boxes: number; open_box_gross: number }>>>({});
+  const [countsForDate, setCountsForDate] = useState<Record<string, Record<'opening' | 'closing', { unopened_boxes: number; open_box_gross: number; staff_member_id: string | null }>>>({});
+  const [periodStaffMap, setPeriodStaffMap] = useState<Record<string, { opening_staff_id: string | null; closing_staff_id: string | null }>>({});
   const [shiftMeta, setShiftMeta] = useState<{
     openingCount: number;
     openingTime: string | null;
@@ -201,8 +219,10 @@ export function BRReport() {
     session: 'opening' | 'closing';
     unopened_boxes: number;
     open_box_gross: number;
+    staff_member_id: string | null;
   } | null>(null);
   const [savingEdit, setSavingEdit] = useState(false);
+  const canEdit = canEditStore(profile, store?.id);
 
   type SalesLineDetail = {
     sales_key: string;
@@ -325,11 +345,14 @@ export function BRReport() {
     session: 'opening' | 'closing',
     targetDate = date,
     initialBoxes?: number,
-    initialGross?: number
+    initialGross?: number,
+    initialStaffId?: string | null
   ) => {
+    if (!canEdit) return;
     const existing = countsForDate[item_id]?.[session];
     const unopened = initialBoxes !== undefined ? initialBoxes : (existing?.unopened_boxes || 0);
     const gross = initialGross !== undefined ? initialGross : (existing?.open_box_gross || 0);
+    const staffId = initialStaffId !== undefined ? initialStaffId : (existing?.staff_member_id ?? null);
     setEditModal({
       item_id,
       flavour,
@@ -337,11 +360,12 @@ export function BRReport() {
       session,
       unopened_boxes: unopened,
       open_box_gross: gross,
+      staff_member_id: staffId,
     });
   };
 
   const handleSaveEdit = async () => {
-    if (!store || !editModal) return;
+    if (!store || !editModal || !canEdit) return;
     setSavingEdit(true);
     try {
       const { data: { user } } = await supabase.auth.getUser();
@@ -362,6 +386,7 @@ export function BRReport() {
         unopened_boxes: unopened,
         open_box_gross: gross,
         grams: computedGrams,
+        ...(editModal.staff_member_id ? { staff_member_id: editModal.staff_member_id } : {}),
         submitted_by_profile_id: user?.id,
         updated_at: new Date().toISOString(),
       }, { onConflict: 'store_id,item_id,count_date,session' });
@@ -398,18 +423,19 @@ export function BRReport() {
           supabase.rpc('br_daily_report', { p_store_id: store.id, p_date: date }),
           supabase.rpc('br_sales_lines', { p_store_id: store.id, p_from: date, p_to: date }),
           supabase.from('items')
-            .select('id, name, tasting_allowance_grams, item_categories!inner(brand_id, is_flavour, name, sort_order, bulk_price)')
+            .select('id, name, allowance_percent, tasting_allowance_grams, tare_grams, full_box_grams, rate, item_categories!inner(brand_id, is_flavour, name, sort_order, bulk_price)')
             .eq('is_active', true)
             .eq('item_categories.brand_id', store.brand_id)
             .eq('item_categories.is_flavour', true)
             .order('name'),
           supabase.from('br_flavour_counts')
-            .select('item_id, count_date, session, unopened_boxes, open_box_gross, grams, created_at, updated_at, staff_members(name)')
+            .select('item_id, count_date, session, unopened_boxes, open_box_gross, grams, staff_member_id, created_at, updated_at, staff_members(name)')
             .eq('store_id', store.id)
             .order('count_date', { ascending: false })
-            .limit(500),
+            .order('session', { ascending: true })
+            .limit(2000),
           supabase.from('br_flavour_counts')
-            .select('item_id, count_date, session, unopened_boxes, open_box_gross, grams, created_at, updated_at, staff_members(name)')
+            .select('item_id, count_date, session, unopened_boxes, open_box_gross, grams, staff_member_id, created_at, updated_at, staff_members(name)')
             .eq('store_id', store.id)
             .eq('count_date', date),
           supabase.from('daily_sales_summary')
@@ -422,8 +448,10 @@ export function BRReport() {
         const allowMap: Record<string, number> = {};
         // eslint-disable-next-line @typescript-eslint/no-explicit-any
         (flvRows || []).forEach((f: any) => {
-          const p = Number(f.allowance_percent ?? f.tasting_allowance_grams ?? 0);
-          allowMap[f.id] = p > 0 ? p : 5;
+          const p = f.allowance_percent !== null && f.allowance_percent !== undefined
+            ? Number(f.allowance_percent)
+            : (Number(f.tasting_allowance_grams) > 0 ? Number(f.tasting_allowance_grams) : 5);
+          allowMap[f.id] = p;
         });
         setFlavourAllowMap(allowMap);
 
@@ -432,7 +460,7 @@ export function BRReport() {
         setUnmatched(((lines || []) as { matched_by: string }[]).filter(l => l.matched_by === 'none' || l.matched_by === 'no_flavour').length);
         setSalesLinesByItem(groupSalesLinesByItem(lines));
 
-        const countsMap: Record<string, Record<'opening' | 'closing', { unopened_boxes: number; open_box_gross: number }>> = {};
+        const countsMap: Record<string, Record<'opening' | 'closing', { unopened_boxes: number; open_box_gross: number; staff_member_id: string | null }>> = {};
         let openCount = 0;
         let closeCount = 0;
         let latestOpenIso: string | null = null;
@@ -443,14 +471,15 @@ export function BRReport() {
         (dateCounts || []).forEach(c => {
           if (!countsMap[c.item_id]) {
             countsMap[c.item_id] = {
-              opening: { unopened_boxes: 0, open_box_gross: 0 },
-              closing: { unopened_boxes: 0, open_box_gross: 0 },
+              opening: { unopened_boxes: 0, open_box_gross: 0, staff_member_id: null },
+              closing: { unopened_boxes: 0, open_box_gross: 0, staff_member_id: null },
             };
           }
           const ses = c.session as 'opening' | 'closing';
           countsMap[c.item_id][ses] = {
             unopened_boxes: Number(c.unopened_boxes) || 0,
             open_box_gross: Number(c.open_box_gross) || 0,
+            staff_member_id: c.staff_member_id ?? null,
           };
           const t = c.updated_at || c.created_at;
           const staffName = (c as unknown as { staff_members?: { name: string } }).staff_members?.name || null;
@@ -497,7 +526,10 @@ export function BRReport() {
           }
         });
 
-        const invList: InventoryItem[] = ((flvRows || []) as unknown as { id: string; name: string; item_categories: { name: string; sort_order: number; bulk_price?: number | null } }[])
+        const invList: InventoryItem[] = ((flvRows || []) as unknown as {
+          id: string; name: string; rate?: number | null; full_box_grams?: number | null; tare_grams?: number | null;
+          item_categories: { name: string; sort_order: number; bulk_price?: number | null };
+        }[])
           .map(f => {
             const c = latestByItem[f.id];
             return {
@@ -505,6 +537,9 @@ export function BRReport() {
               name: f.name,
               range_name: f.item_categories?.name || 'Ice Cream',
               bulk_price: Number(f.item_categories?.bulk_price) || 0,
+              rate: f.rate === null || f.rate === undefined ? null : Number(f.rate),
+              full_box_grams: f.full_box_grams === null || f.full_box_grams === undefined ? null : Number(f.full_box_grams),
+              tare_grams: Number(f.tare_grams) || EMPTY_BOX_GRAMS,
               unopened_boxes: c?.unopened_boxes ?? 0,
               open_box_gross: c?.open_box_gross ?? 0,
               net_grams: c?.grams ?? 0,
@@ -545,7 +580,7 @@ export function BRReport() {
             .lte('entry_date', activeTo)
             .limit(2000),
           supabase.from('items')
-            .select('id, name, code, tasting_allowance_grams, item_categories!inner(brand_id, is_flavour, name, sort_order, bulk_price)')
+            .select('id, name, code, allowance_percent, tasting_allowance_grams, tare_grams, full_box_grams, rate, item_categories!inner(brand_id, is_flavour, name, sort_order, bulk_price)')
             .eq('is_active', true)
             .eq('item_categories.brand_id', store.brand_id)
             .eq('item_categories.is_flavour', true)
@@ -554,7 +589,8 @@ export function BRReport() {
             .select('item_id, count_date, session, unopened_boxes, open_box_gross, grams, created_at, updated_at, staff_members(name)')
             .eq('store_id', store.id)
             .order('count_date', { ascending: false })
-            .limit(1000),
+            .order('session', { ascending: true })
+            .limit(2000),
         ]);
 
         // Bound POS sales to the actual counted date window:
@@ -567,23 +603,33 @@ export function BRReport() {
         const hasClosingOnEnd = counts.some(c => c.count_date === activeTo && c.session === 'closing');
         const effectiveSalesTo = hasClosingOnEnd || activeTo <= effectiveSalesFrom ? activeTo : addDays(activeTo, -1);
 
-        const { data: lines, error: linesErr } = await supabase.rpc('br_sales_lines', {
-          p_store_id: store.id,
-          p_from: effectiveSalesFrom,
-          p_to: effectiveSalesTo,
-        });
+        const [{ data: lines, error: linesErr }, { data: dailySalesRows, error: dailySalesErr }] = await Promise.all([
+          supabase.rpc('br_sales_lines', {
+            p_store_id: store.id,
+            p_from: effectiveSalesFrom,
+            p_to: effectiveSalesTo,
+          }),
+          supabase.rpc('br_sales_daily_flavour', {
+            p_store_id: store.id,
+            p_from: effectiveSalesFrom,
+            p_to: effectiveSalesTo,
+          }),
+        ]);
 
         if (linesErr) setError(linesErr.message);
 
         const salesLinesList = (lines || []) as unknown as Array<{ item_id: string | null; grams: number; matched_by: string }>;
+        const dailyFlavourList = !dailySalesErr && Array.isArray(dailySalesRows)
+          ? (dailySalesRows as unknown as Array<{ entry_date: string; item_id: string; grams: number }>)
+          : null;
         setUnmatched(salesLinesList.filter(l => l.matched_by === 'none' || l.matched_by === 'no_flavour').length);
         setSalesLinesByItem(groupSalesLinesByItem(lines));
 
         const numDays = Math.max(1, Math.round((new Date(effectiveSalesTo + 'T00:00:00Z').getTime() - new Date(effectiveSalesFrom + 'T00:00:00Z').getTime()) / 86400000) + 1);
 
         const summaries = (salesSummaries || []).filter(s => s.entry_date >= effectiveSalesFrom && s.entry_date <= effectiveSalesTo);
-        const salesDaysCount = summaries.filter(s => s.has_items || Number(s.net_sales) > 0).length;
-        const totalNetSales = summaries.reduce((t, s) => t + (Number(s.net_sales) || 0), 0);
+        const salesDaysCount = summaries.filter(s => s.has_items || (s.has_summary !== false && Number(s.net_sales) > 0)).length;
+        const totalNetSales = summaries.filter(s => s.has_summary !== false).reduce((t, s) => t + (Number(s.net_sales) || 0), 0);
         const hasAnySales = summaries.some(s => s.has_items);
 
         type FlvItem = {
@@ -591,7 +637,10 @@ export function BRReport() {
           name: string;
           code: string | null;
           tasting_allowance_grams?: number;
-          allowance_percent?: number;
+          allowance_percent?: number | null;
+          tare_grams?: number | null;
+          full_box_grams?: number | null;
+          rate?: number | null;
           item_categories: { name: string; sort_order: number; bulk_price?: number | null };
         };
 
@@ -601,6 +650,7 @@ export function BRReport() {
         let totReceivedBoxes = 0;
         let totSoldGrams = 0;
         let totWastedGrams = 0;
+        const staffByFlavour: Record<string, { opening_staff_id: string | null; closing_staff_id: string | null }> = {};
 
         const calculatedPeriodRows: BRPeriodReportRow[] = flvItems.map(f => {
           const itemCounts = counts.filter(c => c.item_id === f.id);
@@ -620,6 +670,10 @@ export function BRReport() {
           const hasCompletedWindow = Boolean(rawStartC && rawEndC && effFrom <= effTo);
           const startC = rawStartC;
           const endC = hasCompletedWindow ? rawEndC : null;
+          staffByFlavour[f.id] = {
+            opening_staff_id: startC?.staff_member_id ?? null,
+            closing_staff_id: endC?.staff_member_id ?? null,
+          };
 
           const delivs = (deliveries || []).filter(d =>
             d.item_id === f.id &&
@@ -638,9 +692,13 @@ export function BRReport() {
           );
           const wastedGrams = wasts.reduce((sum, w) => sum + Number(w.quantity_wasted || 0), 0);
 
-          const soldGrams = hasCompletedWindow
-            ? salesLinesList.filter(l => l.item_id === f.id).reduce((sum, l) => sum + Number(l.grams || 0), 0)
-            : 0;
+          const soldGrams = !hasCompletedWindow
+            ? 0
+            : dailyFlavourList !== null
+              ? dailyFlavourList
+                  .filter(d => d.item_id === f.id && d.entry_date >= effFrom && d.entry_date <= effTo)
+                  .reduce((sum, d) => sum + Number(d.grams || 0), 0)
+              : salesLinesList.filter(l => l.item_id === f.id).reduce((sum, l) => sum + Number(l.grams || 0), 0);
 
           totReceivedGrams += receivedGrams;
           totReceivedBoxes += receivedBoxes;
@@ -655,23 +713,22 @@ export function BRReport() {
           const expected = startGrams !== null ? startGrams + receivedGrams - soldGrams - wastedGrams : null;
           const gap = used !== null ? used - soldGrams - wastedGrams : null;
 
-          const isRollCake = /roll cake/i.test(f.item_categories?.name || '') || /roll cake/i.test(f.name);
-          const p = Number(f.allowance_percent ?? f.tasting_allowance_grams ?? 0);
-          const effectivePct = p > 0 ? p : 5;
-          const salesAllow = Math.round(soldGrams * (effectivePct / 100));
-          // Multi-day base floor for low/zero sales (tasting spoons + evening door thaw):
-          // Day 1 = 20g, Day 7 = 40g, Day 15 = 60g, Day 30 = 80g
-          const baseFloor = numDays <= 1
-            ? 20
-            : numDays <= 7
-              ? Math.round(20 + ((numDays - 1) * (20 / 6)))
-              : numDays <= 15
-                ? Math.round(40 + ((numDays - 7) * (20 / 8)))
-                : Math.round(60 + Math.min(20, (numDays - 15) * 1.33));
-          // Roll cake has no tasting: 10g allowance only if there are sales, 0g if no sales
-          const allowance = isRollCake ? (soldGrams > 0 ? 10 : 0) : Math.max(baseFloor, salesAllow);
+          const isRollCake = isRollCakeItem(f.name, f.item_categories?.name);
+          const effectivePct = f.allowance_percent !== null && f.allowance_percent !== undefined
+            ? Number(f.allowance_percent)
+            : (Number(f.tasting_allowance_grams) > 0 ? Number(f.tasting_allowance_grams) : 5);
+          const windowDays = hasCompletedWindow
+            ? Math.max(1, Math.round((new Date(effTo + 'T00:00:00Z').getTime() - new Date(effFrom + 'T00:00:00Z').getTime()) / 86400000) + 1)
+            : numDays;
+          const allowance = computeBRAllowance({
+            soldGrams,
+            allowancePercent: f.allowance_percent,
+            tastingAllowanceGrams: f.tasting_allowance_grams,
+            isRollCake,
+            days: windowDays,
+          });
           const netShortage = (gap ?? 0) - allowance;
-          const isOver = isCounted && netShortage > 0;
+          const isOver = isCounted && hasAnySales && netShortage > 0;
           const shortageGrams = isOver ? netShortage : 0;
 
           const hasAnyActivity = (startGrams !== null && startGrams > 0) || (endGrams !== null && endGrams > 0) || receivedGrams > 0 || soldGrams > 0 || wastedGrams > 0;
@@ -722,6 +779,7 @@ export function BRReport() {
         });
 
         setPeriodRows(calculatedPeriodRows);
+        setPeriodStaffMap(staffByFlavour);
         setPeriodMeta({
           totalDays: numDays,
           salesDaysCount,
@@ -759,6 +817,9 @@ export function BRReport() {
               name: f.name,
               range_name: f.item_categories?.name || 'Ice Cream',
               bulk_price: Number(f.item_categories?.bulk_price) || 0,
+              rate: f.rate === null || f.rate === undefined ? null : Number(f.rate),
+              full_box_grams: f.full_box_grams === null || f.full_box_grams === undefined ? null : Number(f.full_box_grams),
+              tare_grams: Number(f.tare_grams) || EMPTY_BOX_GRAMS,
               unopened_boxes: c?.unopened_boxes ?? 0,
               open_box_gross: c?.open_box_gross ?? 0,
               net_grams: c?.grams ?? 0,
@@ -781,32 +842,43 @@ export function BRReport() {
 
   useEffect(() => { load(); }, [load]);
 
+  // Fetch staff_member_id for multi-day counts as well (findAllFlavourCounts already selects staff_members(name); add staff_member_id to select below)
   // Calculations for Single Day
+  const noSales1d = !shiftMeta.hasItems || rows.some(r => r.status === 'NO_SALES');
   const rowsWithCalc = rows.map(r => {
-    const pct = flavourAllowMap[r.item_id] ?? (r.allowancePercent || 5);
-    const salesAllow = Math.round((r.sold || 0) * (pct / 100));
-    const isRollCake = /roll cake/i.test(r.flavour || '');
-    // 20g daily base floor for customer sample spoons (5-10g) & evening softening/scale shift (10-15g)
-    // Roll cake has no tasting: 10g allowance only if there are sales, 0g if no sales
-    const allow = isRollCake ? ((r.sold || 0) > 0 ? 10 : 0) : Math.max(20, salesAllow);
+    const pct = flavourAllowMap[r.item_id] ?? r.allowancePercent ?? 5;
+    const isRollCake = isRollCakeItem(r.flavour, r.range_name);
+    const allow = computeBRAllowance({
+      soldGrams: r.sold || 0,
+      allowancePercent: pct,
+      isRollCake,
+      days: 1,
+    });
     const gap = r.gap ?? 0;
     const isCounted = r.opening !== null && r.closing !== null;
     const netShortage = gap - allow;
-    const isOver = isCounted && netShortage > 0;
+    const isOver = isCounted && !noSales1d && netShortage > 0;
     const shortageGrams = isOver ? netShortage : 0;
     return {
       ...r,
       allowancePercent: pct,
       calculatedAllowance: allow,
       shortageGrams,
-      computedStatus: (!isCounted ? 'NOT_COUNTED' : isOver ? 'OVER' : gap < -allow - 50 ? 'CHECK' : 'OK') as BRReportRow['status'],
+      computedStatus: (!isCounted
+        ? 'NOT_COUNTED'
+        : noSales1d
+          ? 'NO_SALES'
+          : isOver
+            ? 'OVER'
+            : gap < -allow - 50
+              ? 'CHECK'
+              : 'OK') as BRReportRow['status'],
     };
   });
 
   const over1d = rowsWithCalc.filter(r => r.shortageGrams > 0);
   const totalShortageGrams1d = over1d.reduce((t, r) => t + r.shortageGrams, 0);
   const totalAllowanceGrams1d = rowsWithCalc.reduce((t, r) => t + r.calculatedAllowance, 0);
-  const noSales1d = !shiftMeta.hasItems && rows.some(r => r.status === 'NO_SALES');
   const overnight1d = rows.filter(r => r.overnight_change !== null && r.overnight_change < -50);
 
   const shown1d = rowsWithCalc.filter(r => {
@@ -995,8 +1067,8 @@ export function BRReport() {
                 </div>
               )}
 
-              {/* Admin Clear Sales Helper (Only visible for 1d) */}
-              {period === '1d' && !noSales1d && (profile?.role === 'super_admin' || profile?.role === 'admin') && (
+              {/* Admin Clear Sales Helper (Only visible for 1d when allowed to edit) */}
+              {period === '1d' && !noSales1d && canEdit && (
                 <button
                   className={styles.secondaryButton}
                   style={{ fontSize: '0.8rem', padding: '0.35rem 0.65rem', color: 'var(--danger)', borderColor: 'rgba(255,23,68,0.3)' }}
@@ -1310,26 +1382,30 @@ export function BRReport() {
                         <td className={styles.alignRight}>
                           <div className={styles.countCell}>
                             <span>{r.opening !== null ? grams(r.opening) : '—'}</span>
-                            <button
-                              className={styles.editCellBtn}
-                              onClick={() => openEditModal(r.item_id, r.flavour, 'opening')}
-                              title="Edit opening count"
-                            >
-                              ✏️ Edit
-                            </button>
+                            {canEdit && (
+                              <button
+                                className={styles.editCellBtn}
+                                onClick={() => openEditModal(r.item_id, r.flavour, 'opening')}
+                                title="Edit opening count"
+                              >
+                                ✏️ Edit
+                              </button>
+                            )}
                           </div>
                         </td>
                         <td className={styles.alignRight}>{r.received ? grams(r.received) : '—'}</td>
                         <td className={styles.alignRight}>
                           <div className={styles.countCell}>
                             <span>{r.closing !== null ? grams(r.closing) : <span style={{ color: 'var(--text-secondary)' }}>Pending weigh</span>}</span>
-                            <button
-                              className={styles.editCellBtn}
-                              onClick={() => openEditModal(r.item_id, r.flavour, 'closing')}
-                              title="Edit closing count"
-                            >
-                              ✏️ Edit
-                            </button>
+                            {canEdit && (
+                              <button
+                                className={styles.editCellBtn}
+                                onClick={() => openEditModal(r.item_id, r.flavour, 'closing')}
+                                title="Edit closing count"
+                              >
+                                ✏️ Edit
+                              </button>
+                            )}
                           </div>
                         </td>
                         <td className={styles.alignRight}>{r.used !== null ? grams(r.used) : '—'}</td>
@@ -1399,7 +1475,7 @@ export function BRReport() {
                                 </div>
                               )}
                             </div>
-                            {r.opening_date && (
+                            {canEdit && r.opening_date && (
                               <button
                                 className={styles.editCellBtn}
                                 onClick={() => openEditModal(
@@ -1408,7 +1484,8 @@ export function BRReport() {
                                   (r.opening_session as 'opening' | 'closing') || 'opening',
                                   r.opening_date!,
                                   r.opening_unopened_boxes,
-                                  r.opening_open_box_gross
+                                  r.opening_open_box_gross,
+                                  periodStaffMap[r.item_id]?.opening_staff_id ?? null
                                 )}
                                 title={`Edit opening count for ${r.flavour} on ${r.opening_date}`}
                               >
@@ -1445,7 +1522,7 @@ export function BRReport() {
                                 </div>
                               )}
                             </div>
-                            {r.closing_date && (
+                            {canEdit && r.closing_date && (
                               <button
                                 className={styles.editCellBtn}
                                 onClick={() => openEditModal(
@@ -1454,7 +1531,8 @@ export function BRReport() {
                                   (r.closing_session as 'opening' | 'closing') || 'closing',
                                   r.closing_date!,
                                   r.closing_unopened_boxes,
-                                  r.closing_open_box_gross
+                                  r.closing_open_box_gross,
+                                  periodStaffMap[r.item_id]?.closing_staff_id ?? null
                                 )}
                                 title={`Edit closing count for ${r.flavour} on ${r.closing_date}`}
                               >
@@ -1490,7 +1568,7 @@ export function BRReport() {
                           <span className={styles[st.cls]} title={st.help}>{st.label}</span>
                         </td>
                       </tr>
-                      {renderSoldBreakdownRow(r.item_id, `main-${r.item_id}`, 11)}
+                      {renderSoldBreakdownRow(r.item_id, `main-${r.item_id}`, 10)}
                       </React.Fragment>
                     );
                   })}
@@ -1520,10 +1598,15 @@ export function BRReport() {
             {(profile?.role === 'super_admin' || profile?.role === 'admin') && (() => {
               const byCat: Record<string, number> = {};
               let totalVal = 0;
-              for (const item of inventory as (typeof inventory[number] & { bulk_price?: number; rate?: number; full_box_grams?: number | null })[]) {
-                const boxGrams = Number(item.full_box_grams) > 0 ? Number(item.full_box_grams) : FULL_BOX_GRAMS;
-                const price = Number(item.rate) > 0 ? Number(item.rate) : (Number(item.bulk_price) || 0);
-                const val = ((Number(item.net_grams) || 0) / boxGrams) * price;
+              for (const item of inventory) {
+                const val = computeBRItemStockValue({
+                  grams: Number(item.net_grams) || 0,
+                  name: item.name,
+                  categoryName: item.range_name,
+                  rate: item.rate,
+                  fullBoxGrams: item.full_box_grams,
+                  bulkPrice: item.bulk_price,
+                });
                 totalVal += val;
                 const cat = item.range_name || 'Other';
                 byCat[cat] = (byCat[cat] || 0) + val;
@@ -1576,7 +1659,8 @@ export function BRReport() {
                 </thead>
                 <tbody>
                   {filteredInventory.map(i => {
-                    const openNet = i.open_box_gross > EMPTY_BOX_GRAMS ? i.open_box_gross - EMPTY_BOX_GRAMS : 0;
+                    const tare = Number(i.tare_grams) > 0 ? Number(i.tare_grams) : EMPTY_BOX_GRAMS;
+                    const openNet = i.open_box_gross > tare ? i.open_box_gross - tare : 0;
                     return (
                       <tr key={i.item_id}>
                         <td className={styles.stickyCol} style={{ fontWeight: 600 }}>
@@ -1613,8 +1697,14 @@ export function BRReport() {
         </>
       )}
 
-      {/* EDIT MODAL FOR 1D SHIFT */}
-      {editModal && (
+      {/* EDIT MODAL FOR 1D / PERIOD SHIFT */}
+      {canEdit && editModal && (() => {
+        const isRC = editModal.flavour.toLowerCase().includes('roll cake');
+        const isIr = editModal.flavour.toLowerCase().includes('iranian');
+        const fullBoxG = isRC ? (isIr ? 637 : 900) : FULL_BOX_GRAMS;
+        const tareG = isRC ? 310 : EMPTY_BOX_GRAMS;
+        const maxGross = Math.max(2500, fullBoxG + tareG + 250);
+        return (
         <div style={{
           position: 'fixed', inset: 0, background: 'rgba(0,0,0,0.6)', display: 'flex', alignItems: 'center', justifyContent: 'center', zIndex: 999
         }}>
@@ -1629,7 +1719,7 @@ export function BRReport() {
             <div style={{ display: 'flex', flexDirection: 'column', gap: '1rem', marginBottom: '1.25rem' }}>
               <div>
                 <label style={{ display: 'block', fontSize: '0.85rem', fontWeight: 600, marginBottom: '0.3rem' }}>
-                  Unopened Sealed Boxes ({editModal.flavour.toLowerCase().includes('roll cake') ? (editModal.flavour.toLowerCase().includes('iranian') ? '637 g' : '900 g') : '2,250 g'} each):
+                  Unopened Sealed Boxes ({fullBoxG.toLocaleString('en-IN')} g each):
                 </label>
                 <input
                   type="number"
@@ -1650,7 +1740,7 @@ export function BRReport() {
                 <input
                   type="number"
                   min="0"
-                  max="2500"
+                  max={maxGross}
                   className={styles.searchInput}
                   style={{ width: '100%' }}
                   value={editModal.open_box_gross}
@@ -1659,7 +1749,7 @@ export function BRReport() {
                   onKeyDown={e => { if (e.key === 'ArrowUp' || e.key === 'ArrowDown') e.preventDefault(); }}
                 />
                 <span style={{ fontSize: '0.75rem', color: 'var(--text-secondary)', marginTop: '0.25rem', display: 'block' }}>
-                  Empty {editModal.flavour.toLowerCase().includes('roll cake') ? 'tray tare of 310 g' : `box tare of ${EMPTY_BOX_GRAMS} g`} is deducted automatically.
+                  Empty {isRC ? 'tray tare of 310 g' : `box tare of ${EMPTY_BOX_GRAMS} g`} is deducted automatically (max {maxGross} g).
                 </span>
               </div>
             </div>
@@ -1684,7 +1774,8 @@ export function BRReport() {
             </div>
           </div>
         </div>
-      )}
+        );
+      })()}
     </div>
   );
 }

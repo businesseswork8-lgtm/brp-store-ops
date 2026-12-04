@@ -26,6 +26,8 @@ const storeLinks: NavLink[] = [
   daySummaryLink,
 ];
 
+const liveAuditLink: NavLink = { href: '/super-admin/live-audit', label: 'Live Store Audit', icon: '🔍' };
+
 // Owner / Admin overview screens
 const overviewLinks: NavLink[] = [
   { href: '/super-admin', label: 'All Stores', icon: '🏬' },
@@ -39,7 +41,7 @@ const usersLink: NavLink = { href: '/super-admin/users', label: 'Staff & Logins'
 function groupsForRole(role: Profile['role'], canEdit: boolean) {
   if (role === 'super_admin') {
     return [
-      { group: 'Overview', links: overviewLinks },
+      { group: 'Overview', links: [overviewLinks[0], liveAuditLink, ...overviewLinks.slice(1)] },
       { group: 'Store Work', links: storeLinks.filter(l => l.href !== '/store/eod-report') },
       { group: 'Settings', links: [itemsLink, usersLink] },
     ];
@@ -82,18 +84,25 @@ export function Sidebar() {
     fetchProfile();
   }, [supabase]);
 
-  // Load collapse state from localStorage on mount
+  // Load collapse state from localStorage on mount; store role can never be trapped collapsed
+  const canCollapse = profile?.role === 'super_admin' || profile?.role === 'admin';
   useEffect(() => {
-    const stored = localStorage.getItem('sidebar_collapsed') === 'true';
-    if (stored) {
-      setIsCollapsed(true);
-      document.documentElement.style.setProperty('--sidebar-width', '72px');
-    } else {
+    if (!profile) {
       document.documentElement.style.setProperty('--sidebar-width', '260px');
+      return;
     }
-  }, []);
+    if (!canCollapse) {
+      setIsCollapsed(false);
+      document.documentElement.style.setProperty('--sidebar-width', '260px');
+      return;
+    }
+    const stored = localStorage.getItem('sidebar_collapsed') === 'true';
+    setIsCollapsed(stored);
+    document.documentElement.style.setProperty('--sidebar-width', stored ? '72px' : '260px');
+  }, [profile, canCollapse]);
 
   const toggleCollapse = () => {
+    if (!canCollapse) return;
     setIsCollapsed(prev => {
       const next = !prev;
       localStorage.setItem('sidebar_collapsed', String(next));
@@ -113,6 +122,7 @@ export function Sidebar() {
   useEffect(() => { setOpen(false); }, [pathname]);
 
   const handleLogout = async () => {
+    localStorage.removeItem('selectedStore');
     await supabase.auth.signOut();
     router.push('/login');
     router.refresh();
@@ -120,7 +130,6 @@ export function Sidebar() {
 
   // Show nothing role-specific until we know the role
   const menuGroups = profile ? groupsForRole(profile.role, Boolean(profile.can_edit)) : [];
-  const canCollapse = profile?.role === 'super_admin' || profile?.role === 'admin';
 
   return (
     <>

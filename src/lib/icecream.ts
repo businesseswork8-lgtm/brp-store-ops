@@ -29,7 +29,11 @@ export const boxEntryEmpty = (e: BoxEntry) => e.unopened.trim() === '' && e.open
  * Net grams of ice cream, or an error message staff can act on.
  * An empty entry is NOT allowed (staff enter 0 boxes if none).
  */
-export function boxNet(item: BoxItem, e: BoxEntry): { grams: number | null; grossGrams?: number; error: string | null } {
+export function boxNet(
+  item: BoxItem,
+  e: BoxEntry,
+  options?: { allowIntegerKg?: boolean }
+): { grams: number | null; grossGrams?: number; error: string | null } {
   if (boxEntryEmpty(e)) return { grams: null, error: null };
   const tareGrams = Number(item.tare_grams) > 0 ? Number(item.tare_grams) : EMPTY_BOX_GRAMS;
   const fullBoxGrams = Number(item.full_box_grams) > 0 ? Number(item.full_box_grams) : FULL_BOX_GRAMS;
@@ -41,9 +45,12 @@ export function boxNet(item: BoxItem, e: BoxEntry): { grams: number | null; gros
   if (isNaN(gross) || gross < 0) return { grams: null, error: `${item.name}: check the open box weight` };
 
   // Smart conversion:
-  // 1. If staff entered kg (e.g. 1.45, 0.85, 2.085), convert to grams (1450g, 850g, 2085g)
-  // 2. If staff entered grams with decimals (e.g. 2085.7, 513.2), round to whole grams
-  if (gross > 0 && gross <= 3.0) {
+  // 1. Decimal kg like 1.45, 0.85 always convert to grams immediately.
+  // 2. Small integer like 1 or 2 converts to kg ONLY on blur/explicit save (allowIntegerKg !== false),
+  //    so typing "1" on the way to "1450" never auto-saves as 1000 g mid-keystroke.
+  const allowIntKg = options?.allowIntegerKg ?? true;
+  const hasDecimal = e.openGross.includes('.');
+  if (gross > 0 && gross <= 3.0 && (hasDecimal || allowIntKg)) {
     gross = Math.round(gross * 1000);
   } else {
     gross = Math.round(gross);

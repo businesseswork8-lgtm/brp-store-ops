@@ -7,6 +7,82 @@ export const BR_BRAND_ID = '22222222-2222-2222-2222-222222222222';
 
 export const isBRStore = (store: { brand_id: string } | null | undefined) => store?.brand_id === BR_BRAND_ID;
 
+export function isRollCakeItem(name?: string | null, categoryName?: string | null): boolean {
+  return Boolean(
+    categoryName?.toLowerCase().includes('roll cake') ||
+    name?.toLowerCase().includes('roll cake')
+  );
+}
+
+/**
+ * Canonical BR allowance rule across All Stores, Day Summary, Stock Report, and SQL:
+ * - Roll Cake: flat 10 g if any sold during the period, else 0 g.
+ * - Ice Cream / Gelato: GREATEST(floor, ROUND(soldGrams * allowPct / 100))
+ *   where daily floor = 20 g, scaling 20 -> 40 (7d) -> 60 (15d) -> 80 (30d+) for multi-day periods.
+ */
+export function computeBRAllowance(opts: {
+  soldGrams: number;
+  allowancePercent?: number | null;
+  tastingAllowanceGrams?: number | null;
+  isRollCake: boolean;
+  days?: number;
+}): number {
+  const sold = Math.max(0, Number(opts.soldGrams || 0));
+  if (opts.isRollCake) return sold > 0 ? 10 : 0;
+
+  let allowPct = 5;
+  if (opts.allowancePercent !== null && opts.allowancePercent !== undefined) {
+    allowPct = Number(opts.allowancePercent);
+  } else if (Number(opts.tastingAllowanceGrams) > 0) {
+    allowPct = Number(opts.tastingAllowanceGrams);
+  }
+  allowPct = Math.max(0, allowPct);
+
+  const days = Math.max(1, opts.days ?? 1);
+  let baseFloor = 20;
+  if (days > 1) {
+    if (days <= 7) baseFloor = Math.round(20 + ((days - 1) * (20 / 6)));
+    else if (days <= 15) baseFloor = Math.round(40 + ((days - 7) * (20 / 8)));
+    else baseFloor = Math.round(60 + Math.min(20, (days - 15) * 1.33));
+  }
+  return Math.max(baseFloor, Math.round(sold * (allowPct / 100)));
+}
+
+/** Canonical BR stock value (₹) for both ice cream tubs and Roll Cakes. */
+export function computeBRItemStockValue(opts: {
+  grams: number;
+  name?: string | null;
+  categoryName?: string | null;
+  rate?: number | null;
+  fullBoxGrams?: number | null;
+  bulkPrice?: number | null;
+}): number {
+  const g = Number(opts.grams || 0);
+  if (g <= 0) return 0;
+  const rollCake = isRollCakeItem(opts.name, opts.categoryName);
+  const fullBox =
+    Number(opts.fullBoxGrams) > 0
+      ? Number(opts.fullBoxGrams)
+      : rollCake
+        ? (opts.name?.toLowerCase().includes('iranian') ? 637 : 900)
+        : 2250;
+
+  if (rollCake && Number(opts.rate) > 0) {
+    return (g / fullBox) * Number(opts.rate);
+  }
+  if (Number(opts.bulkPrice) > 0) {
+    return (g / fullBox) * Number(opts.bulkPrice);
+  }
+  const cat = (opts.categoryName || '').toLowerCase();
+  let unitPrice = rollCake ? 646.54 : 1417;
+  if (cat.includes('gelato')) unitPrice = 1869;
+  else if (cat.includes('divine') || cat.includes('gourmet')) unitPrice = 1743;
+  else if (cat.includes('favourite')) unitPrice = 1417;
+  else if (cat.includes('timeless')) unitPrice = 1181;
+  else if (rollCake) unitPrice = opts.name?.toLowerCase().includes('iranian') || opts.name?.toLowerCase().includes('biscoff') ? 693.45 : 646.54;
+  return (g / fullBox) * unitPrice;
+}
+
 export type Session = 'opening' | 'closing';
 
 export type BRReportRow = {

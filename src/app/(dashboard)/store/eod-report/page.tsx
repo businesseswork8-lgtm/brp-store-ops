@@ -6,8 +6,7 @@ import { displayUnit, toDisplay } from '@/lib/stock/units';
 import { useActiveStore } from '@/lib/hooks/useActiveStore';
 import { istDate, addDays, displayDate, shortDate, formatDateTime, formatTime } from '@/lib/dates';
 import styles from '../store.module.css';
-import { isBRStore, toReportRows, BRReportRow, grams, signedGrams, repairLateNightBRCounts } from '@/lib/br';
-import { FULL_BOX_GRAMS } from '@/lib/icecream';
+import { isBRStore, isRollCakeItem, computeBRAllowance, computeBRItemStockValue, toReportRows, BRReportRow, grams, signedGrams, repairLateNightBRCounts } from '@/lib/br';
 
 export default function EODReportPage() {
   const { supabase, store: activeStore, stores, selectStore, profile, loading: storeLoading } = useActiveStore();
@@ -73,27 +72,62 @@ export default function EODReportPage() {
       supabase.from('daily_wastage_log').select('id, quantity_wasted, created_at, items(name)').eq('store_id', storeId).eq('entry_date', selectedDate).order('created_at', { ascending: true }),
       supabase.from('purchase_orders').select('id, quantity, created_at, items(name)').eq('store_id', storeId).eq('entry_date', selectedDate).order('created_at', { ascending: true }),
       supabase.from('br_flavour_counts').select('session, created_at, updated_at, staff_members(name)').eq('store_id', storeId).eq('count_date', selectedDate),
-      supabase.from('stock_counts').select('item_id, created_at').eq('store_id', storeId).eq('entry_date', selectedDate),
-      supabase.from('stock_counts').select('entry_date, created_at').eq('store_id', storeId).lt('entry_date', selectedDate).order('entry_date', { ascending: false }).limit(20),
-      supabase.from('rista_consumption_uploads').select('uploaded_at').eq('store_id', storeId).lte('date_from', selectedDate).gte('date_to', selectedDate),
+      supabase.from('stock_counts').select('item_id, created_at').eq('store_id', storeId).eq('count_date', selectedDate),
+      supabase.from('stock_counts').select('count_date, created_at').eq('store_id', storeId).lt('count_date', selectedDate).order('count_date', { ascending: false }).limit(20),
+      supabase.from('rista_consumption_uploads').select('created_at').eq('store_id', storeId).lte('date_from', selectedDate).gte('date_to', selectedDate),
       supabase.rpc('stock_variance_report', { p_store_id: storeId, p_from: null, p_to: selectedDate }),
     ]);
 
     if (isBR) {
-      const { data: br, error: brErr } = await supabase.rpc('br_daily_report', { p_store_id: storeId, p_date: selectedDate });
-      setBrRows(brErr ? [] : toReportRows(br));
-      const { data: closingRows } = await supabase
-        .from('br_flavour_counts')
-        .select('grams, items!inner(item_categories!inner(name, bulk_price))')
-        .eq('store_id', storeId)
-        .eq('count_date', selectedDate)
-        .eq('session', 'closing');
+      const [{ data: br, error: brErr }, { data: brItemsMeta }, { data: closingRows }] = await Promise.all([
+        supabase.rpc('br_daily_report', { p_store_id: storeId, p_date: selectedDate }),
+        supabase.from('items')
+          .select('id, allowance_percent, tasting_allowance_grams, item_categories!inner(brand_id, is_flavour)')
+          .eq('item_categories.brand_id', activeStore.brand_id)
+          .eq('item_categories.is_flavour', true),
+        supabase.from('br_flavour_counts')
+          .select('grams, items!inner(name, rate, full_box_grams, item_categories!inner(name, bulk_price))')
+          .eq('store_id', storeId)
+          .eq('count_date', selectedDate)
+          .eq('session', 'closing'),
+      ]);
+      const allowMetaById = new Map<string, { allowance_percent?: number | null; tasting_allowance_grams?: number | null }>();
+      ((brItemsMeta || []) as unknown as { id: string; allowance_percent?: number | null; tasting_allowance_grams?: number | null }[]).forEach(item => {
+        allowMetaById.set(item.id, item);
+      });
+      const parsedBrRows = (brErr ? [] : toReportRows(br)).map(r => {
+        const meta = allowMetaById.get(r.item_id);
+        const allow = computeBRAllowance({
+          soldGrams: r.sold,
+          allowancePercent: meta?.allowance_percent,
+          tastingAllowanceGrams: meta?.tasting_allowance_grams,
+          isRollCake: isRollCakeItem(r.flavour, r.range_name),
+          days: 1,
+        });
+        return { ...r, allowance: allow };
+      });
+      setBrRows(parsedBrRows);
+
       if (closingRows && closingRows.length > 0) {
         const byCat: Record<string, number> = {};
         let total = 0;
-        for (const r of closingRows as unknown as { grams: number; items: { item_categories: { name: string; bulk_price: number | null } } }[]) {
-          const price = Number(r.items?.item_categories?.bulk_price) || 0;
-          const val = ((Number(r.grams) || 0) / FULL_BOX_GRAMS) * price;
+        for (const r of closingRows as unknown as {
+          grams: number;
+          items: {
+            name: string;
+            rate: number | null;
+            full_box_grams: number | null;
+            item_categories: { name: string; bulk_price: number | null };
+          };
+        }[]) {
+          const val = computeBRItemStockValue({
+            grams: Number(r.grams) || 0,
+            name: r.items?.name,
+            categoryName: r.items?.item_categories?.name,
+            rate: r.items?.rate,
+            fullBoxGrams: r.items?.full_box_grams,
+            bulkPrice: r.items?.item_categories?.bulk_price,
+          });
           total += val;
           const cat = r.items?.item_categories?.name || 'Other';
           byCat[cat] = (byCat[cat] || 0) + val;
@@ -147,8 +181,8 @@ export default function EODReportPage() {
       setUsageUploadInfo(null);
     } else {
       // 99 Pancakes: previous closing count is opening baseline; today's stock_counts is closing count
-      const prevDate = generalPrevCounts && generalPrevCounts.length > 0 ? (generalPrevCounts[0] as any).entry_date : null;
-      const prevRowsForDate = prevDate ? (generalPrevCounts as any[]).filter(c => c.entry_date === prevDate) : [];
+      const prevDate = generalPrevCounts && generalPrevCounts.length > 0 ? (generalPrevCounts[0] as any).count_date : null;
+      const prevRowsForDate = prevDate ? (generalPrevCounts as any[]).filter(c => c.count_date === prevDate) : [];
       const prevTime = prevRowsForDate.reduce<string | null>((acc, c) => (!acc || (c.created_at && c.created_at > acc) ? c.created_at : acc), null);
 
       setOpeningWeighInfo(
@@ -162,7 +196,7 @@ export default function EODReportPage() {
       setClosingWeighInfo(closeRows.length > 0 ? { count: closeRows.length, time: closeTime } : null);
 
       const uRows = usageUploads || [];
-      const uTime = uRows.reduce<string | null>((acc, u: any) => (!acc || (u.uploaded_at && u.uploaded_at > acc) ? u.uploaded_at : acc), null);
+      const uTime = uRows.reduce<string | null>((acc, u: any) => (!acc || (u.created_at && u.created_at > acc) ? u.created_at : acc), null);
       setUsageUploadInfo(uRows.length > 0 ? { time: uTime } : null);
     }
 
@@ -725,19 +759,18 @@ export default function EODReportPage() {
 
           {/* Section 3 (Baskin Robbins): ice cream per flavour */}
           {brRows && (() => {
-            const effectiveAllow = (r: BRReportRow) => Math.max(20, r.allowance > 0 ? r.allowance : Math.round(r.sold * 0.05));
+            const noSales = brRows.some(r => r.status === 'NO_SALES');
             const counted = brRows.filter(r => r.opening !== null && r.closing !== null).length;
-            const bad = brRows.filter(r => {
-              const allow = effectiveAllow(r);
+            const bad = noSales ? [] : brRows.filter(r => {
+              const allow = Number(r.allowance || 0);
               const gap = r.gap ?? 0;
               return r.opening !== null && r.closing !== null && gap > allow;
             });
-            const totalShortage = brRows.reduce((sum, r) => {
-              const allow = effectiveAllow(r);
+            const totalShortage = noSales ? 0 : brRows.reduce((sum, r) => {
+              const allow = Number(r.allowance || 0);
               const gap = r.gap ?? 0;
               return sum + (r.opening !== null && r.closing !== null && gap > allow ? gap - allow : 0);
             }, 0);
-            const noSales = brRows.some(r => r.status === 'NO_SALES');
             return (
               <div className={styles.card}>
                 <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '0.5rem', flexWrap: 'wrap', gap: '0.5rem' }}>
@@ -749,18 +782,18 @@ export default function EODReportPage() {
                   )}
                 </div>
                 <div style={{ color: 'var(--text-secondary)', marginBottom: '0.75rem' }}>
-                  {counted} of {brRows.length} bulk flavours weighed at opening and closing. Tasting &amp; thaw allowance applied (minimum 20 g base or 5% of sales, custom per flavour).
+                  {counted} of {brRows.length} bulk flavours &amp; roll cakes weighed at opening and closing. Allowance applied (20 g floor or % of sales for ice cream; 10 g when sold for roll cake).
                 </div>
                 {noSales ? (
                   <div style={{ color: 'var(--warning)' }}>⚠ Sales By Items not uploaded for {selectedDate} — flavours can&apos;t be checked yet.</div>
                 ) : counted === 0 ? null : bad.length === 0 ? (
-                  <div style={{ color: 'var(--success)' }}>✓ Every weighed flavour is within its tasting allowance! (0 g shortage)</div>
+                  <div style={{ color: 'var(--success)' }}>✓ Every weighed flavour is within its allowance! (0 g shortage)</div>
                 ) : (
                   <table className={styles.table}>
                     <thead><tr><th>Flavour</th><th>Used</th><th>Sold</th><th>Wasted</th><th>Gap</th><th>Allowance</th><th>Shortage</th><th>Status</th></tr></thead>
                     <tbody>
                       {bad.map(r => {
-                        const allow = effectiveAllow(r);
+                        const allow = Number(r.allowance || 0);
                         const gap = r.gap ?? 0;
                         const shortage = gap > allow ? gap - allow : 0;
                         return (

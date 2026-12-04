@@ -1,11 +1,11 @@
 'use client';
 
-import React, { useRef, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import Link from 'next/link';
 import { parseRistaPOSFile, ParsedPOSReport } from '@/lib/services/rista-parser';
 import { parseConsumption, ParsedConsumption } from '@/lib/stock/rista-consumption';
 import { isMonthEndAudit, parseMonthEndAudit, AuditLine } from '@/lib/stock/audit-files';
-import { useActiveStore } from '@/lib/hooks/useActiveStore';
+import { canEditStore, useActiveStore } from '@/lib/hooks/useActiveStore';
 import { istDate, addDays } from '@/lib/dates';
 import styles from './page.module.css';
 import { isBRStore } from '@/lib/br';
@@ -35,8 +35,8 @@ function formatShortDate(ymd: string): string {
 export default function UploadPage() {
   const { supabase, store, profile, reload } = useActiveStore();
 
-  // Admin check: Only admin or super_admin can manually pick historical / previous dates
-  const isAdmin = profile?.role === 'super_admin' || profile?.role === 'admin';
+  // Only Super Admin or Admin with can_edit can pick arbitrary historical dates or delete sales
+  const isEditor = canEditStore(profile, store?.id);
 
   // Active shift operating date in IST (honouring 6:00 AM post-midnight cutoff)
   const activeShiftDate = istDate();
@@ -47,7 +47,7 @@ export default function UploadPage() {
   const [usage, setUsage] = useState<Usage | null>(null);
   const [audit, setAudit] = useState<MonthEnd | null>(null);
 
-  // Admin date selection state (defaults to active shift operating date)
+  // Target date selection state (defaults to active shift operating date)
   const [itemsDate, setItemsDate] = useState(activeShiftDate);
   const [auditDate, setAuditDate] = useState(activeShiftDate);
 
@@ -55,16 +55,32 @@ export default function UploadPage() {
   const [saving, setSaving] = useState(false);
   const [message, setMessage] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
   const inputRef = useRef<HTMLInputElement>(null);
+  const userPickedDateRef = useRef(false);
+  const prevStoreIdRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    if (!store?.id) return;
+    if (prevStoreIdRef.current && prevStoreIdRef.current !== store.id) {
+      setFiles([]);
+      setUsage(null);
+      setAudit(null);
+      setMessage(null);
+      setItemsDate(istDate());
+      setAuditDate(istDate());
+      userPickedDateRef.current = false;
+      if (inputRef.current) inputRef.current.value = '';
+    }
+    prevStoreIdRef.current = store.id;
+  }, [store?.id]);
 
   const summary = files.find(f => f.kind === 'summary');
   const items = files.find(f => f.kind === 'items');
+  const isMultiDaySummary = Boolean(summary && (summary.dailySummaries?.length || 0) > 1);
 
-  // Effective sales date:
-  // 1. If Sales Summary is present, the date is extracted directly from the Sales Summary file.
-  // 2. If admin is uploading without summary, use admin's selected itemsDate.
-  // 3. For store staff uploading: if file date is detected from filename use it; otherwise active shift date (istDate()).
-  const staffDefaultDate = activeShiftDate;
-  const effectiveDate = summary?.date || (isAdmin ? itemsDate : (items?.date || staffDefaultDate));
+  // Effective sales date for single-day files:
+  // 1. Single-day Sales Summary carries its exact internal date.
+  // 2. Standalone Sales By Items / Consumption Variance uses selected itemsDate (defaults to detected filename date or activeShiftDate).
+  const effectiveDate = isMultiDaySummary ? null : (summary?.date || itemsDate);
 
   // ---- read files ----
   const readFiles = async (list: FileList | File[]) => {
@@ -82,8 +98,8 @@ export default function UploadPage() {
         } else if (isUsageFile(file.name, head)) {
           use = { ...parseConsumption(buf, file.name), fileName: file.name };
         } else {
-          const parsedItem = { ...parseRistaPOSFile(buf, file.name), fileName: file.name };
-          if (parsedItem.date) {
+          const parsedItem = { ...parseRistaPOSFile(buf, file.name), fileName: file.name, rawFile: file };
+          if (parsedItem.date && !userPickedDateRef.current) {
             setItemsDate(parsedItem.date);
           }
           const idx = newFiles.findIndex(f => f.kind === parsedItem.kind);
@@ -102,8 +118,6 @@ export default function UploadPage() {
   };
 
   // ---- validation ----
-  // Sales financial data is taken from Sales Summary only.
-  // Sales By Items is provided ONLY for flavour variance tracking, NOT for cross-checking net sales.
   const problems: string[] = [];
   const notices: string[] = [];
 
@@ -120,8 +134,28 @@ export default function UploadPage() {
       }
     }
 
-    if (summary?.date && summary.date > todayCal) {
-      problems.push('The Sales Summary date is in the future.');
+    if (summary) {
+      if (summary.dates.some(d => d > todayCal)) {
+        problems.push('The Sales Summary includes a future date.');
+      }
+      if (!isEditor && summary.dates.some(d => d < prevShiftDate)) {
+        problems.push('Store logins can only save Today or Yesterday. Ask an Admin or Super Admin to upload older multi-day Sales Summaries.');
+      }
+    }
+
+    if (isMultiDaySummary && items) {
+      problems.push(`You selected a multi-day Sales Summary (${summary!.dates.length} days) with a single-day Sales By Items file. Please save the multi-day Sales Summary first, then upload Sales By Items per day.`);
+    }
+    if (isMultiDaySummary && usage) {
+      problems.push(`Please save the multi-day Sales Summary separately before uploading Consumption Variance.`);
+    }
+
+    if (!isMultiDaySummary && summary?.date && items?.date && summary.date !== items.date) {
+      notices.push(`ℹ Sales Summary is for ${formatShortDate(summary.date)} (Sales By Items filename timestamp says ${formatShortDate(items.date)}). Both will be saved under ${formatShortDate(summary.date)}.`);
+    }
+
+    if (isMultiDaySummary && summary?.dailySummaries) {
+      notices.push(`📅 Multi-day Sales Summary detected (${summary.dailySummaries.length} days: ${formatShortDate(summary.dates[0])} to ${formatShortDate(summary.dates[summary.dates.length - 1])}) — each day will be split and saved separately.`);
     }
 
     if (usage) {
@@ -134,31 +168,71 @@ export default function UploadPage() {
     }
   }
 
-  if (audit) problems.push(...audit.warnings.map(w => `${audit.fileName}: ${w}`));
+  if (audit) {
+    problems.push(...audit.warnings.map(w => `${audit.fileName}: ${w}`));
+    if (auditDate > todayCal) problems.push('Audit date cannot be in the future.');
+    if (!isEditor && auditDate < prevShiftDate) {
+      problems.push('Store logins can only save counts for Today or Yesterday.');
+    }
+  }
 
   const canSave = Boolean(
     store &&
     (files.length > 0 || usage || audit) &&
-    (effectiveDate || audit) &&
+    (effectiveDate || isMultiDaySummary || audit) &&
     problems.length === 0
   );
 
   // ---- save ----
   const handleSave = async () => {
-    if (!store || (!effectiveDate && !audit)) return;
+    if (!store || (!effectiveDate && !isMultiDaySummary && !audit)) return;
     setSaving(true);
     setMessage(null);
     try {
       const { data: { user } } = await supabase.auth.getUser();
       if (!user) throw new Error('Session expired. Please log in again.');
 
-      const base = { store_id: store.id, entry_date: effectiveDate, submitted_by_profile_id: user.id };
+      // 0. Archive raw CSVs to Supabase Storage (best-effort, non-blocking)
+      for (const f of files) {
+        const rawFile = (f as { rawFile?: File }).rawFile;
+        const archiveFolder = isMultiDaySummary && summary?.dates.length
+          ? `${summary.dates[0]}_to_${summary.dates[summary.dates.length - 1]}`
+          : effectiveDate;
+        if (rawFile && archiveFolder) {
+          await supabase.storage
+            .from('rista-uploads')
+            .upload(`${store.id}/${archiveFolder}/${f.kind}-${f.fileName}`, rawFile, { upsert: true })
+            .catch(() => {});
+        }
+      }
 
-      // 1. Summary: write financial columns strictly from Sales Summary
-      if (summary) {
+      // 1. Summary: write financial columns strictly from Sales Summary (auto-split multi-day!)
+      if (isMultiDaySummary && summary?.dailySummaries?.length) {
+        const rowsPayload = summary.dailySummaries.map(day => {
+          const s = day.summary;
+          return {
+            store_id: store.id,
+            entry_date: day.date,
+            submitted_by_profile_id: user.id,
+            gross_sales: s.gross_sales, net_sales: s.net_sales, total_discount: s.total_discount,
+            discount_breakdown: s.discount_breakdown,
+            total_tax: s.total_tax, service_charges: s.service_charges, total_orders: s.total_orders,
+            cash_amount: s.cash_amount, upi_amount: s.upi_amount, card_amount: s.card_amount,
+            swiggy_amount: s.swiggy_amount, zomato_amount: s.zomato_amount, other_online_amount: s.other_online_amount,
+            dine_in_amount: s.dine_in_amount, takeaway_amount: s.takeaway_amount,
+            has_summary: true,
+          };
+        });
+        const { error } = await supabase
+          .from('daily_sales_summary')
+          .upsert(rowsPayload, { onConflict: 'store_id,entry_date' });
+        if (error) throw error;
+      } else if (summary && effectiveDate) {
         const s = summary.summary;
         const { error } = await supabase.from('daily_sales_summary').upsert({
-          ...base,
+          store_id: store.id,
+          entry_date: effectiveDate,
+          submitted_by_profile_id: user.id,
           gross_sales: s.gross_sales, net_sales: s.net_sales, total_discount: s.total_discount,
           discount_breakdown: s.discount_breakdown,
           total_tax: s.total_tax, service_charges: s.service_charges, total_orders: s.total_orders,
@@ -171,7 +245,7 @@ export default function UploadPage() {
       }
 
       // 2. Items: save item lines solely for flavour variance tracking without modifying summary financials
-      if (items) {
+      if (items && effectiveDate) {
         const { error } = await supabase.rpc('save_sales_items', {
           p_store_id: store.id,
           p_date: effectiveDate,
@@ -185,7 +259,7 @@ export default function UploadPage() {
       }
 
       // 3. Rista usage for the same day
-      if (usage) {
+      if (usage && effectiveDate) {
         const lines = usage.lines.map(l => ({ sku: l.sku, name: l.name, category: l.category, unit: l.unit, ideal_qty: l.ideal_qty, rate: l.rate }));
         const call = (replace: boolean) => supabase.rpc('save_rista_consumption', {
           p_store_id: store.id, p_from: effectiveDate, p_to: effectiveDate, p_file: usage.fileName, p_lines: lines, p_replace: replace,
@@ -209,23 +283,28 @@ export default function UploadPage() {
         });
         if (error) throw error;
         const r = data as { saved: number; in_file: number };
-        auditNote = ` Month-end count saved for ${r.saved} tracked items (${r.in_file - r.saved} in the file aren't tracked in the app).`;
+        auditNote = ` Month-end count saved (${auditDate}) for ${r.saved} tracked items (${r.in_file - r.saved} in the file aren't tracked in the app).`;
       }
 
       const what = [
-        summary && 'Sales Summary',
+        summary && (isMultiDaySummary ? `Sales Summary (${summary.dailySummaries?.length} days)` : 'Sales Summary'),
         items && 'Sales By Items',
         usage && 'Rista usage',
         audit && 'Month-end audit',
       ].filter(Boolean).join(' + ');
 
+      const dateText = isMultiDaySummary && summary?.dates.length
+        ? `, ${summary.dates[0]} to ${summary.dates[summary.dates.length - 1]}`
+        : effectiveDate ? `, ${effectiveDate}` : '';
+
       setMessage({
         type: 'success',
-        text: `✅ ${what} saved for ${store.name}${effectiveDate ? `, ${effectiveDate}` : ''}.${auditNote}`,
+        text: `✅ ${what} saved for ${store.name}${dateText}.${auditNote}`,
       });
       setFiles([]);
       setUsage(null);
       setAudit(null);
+      userPickedDateRef.current = false;
       if (inputRef.current) inputRef.current.value = '';
     } catch (err) {
       console.error(err);
@@ -302,50 +381,88 @@ export default function UploadPage() {
         </Link>
       </header>
 
-      {/* Admin-only date selector: Store staff do not see this to keep it simple and confusion-free */}
-      {isAdmin && !summary && (
+      {/* Target date selector for standalone items / usage (or Store staff Yesterday/Today shift pick) */}
+      {!summary && (
         <div className={styles.dateSection}>
           <div className={styles.dateHeader}>
             <span className={styles.dateLabel}>
-              👑 Admin: Target Date for Upload
+              {isEditor ? '👑 Admin: Target Date for Upload' : '📅 Which Shift Is This File For?'}
             </span>
             <span className={styles.dateHint}>
-              Select sales date for items / usage (store staff upload for the current shift):
+              {isEditor
+                ? 'Select sales date for standalone Sales By Items / Consumption Variance:'
+                : 'Pick Yesterday if you are uploading last night’s file after morning opening:'}
             </span>
           </div>
           <div className={styles.dateButtonGroup}>
             <button
               type="button"
               className={`${styles.dateBtn} ${itemsDate === prevShiftDate ? styles.dateBtnActive : ''}`}
-              onClick={() => setItemsDate(prevShiftDate)}
+              onClick={() => {
+                userPickedDateRef.current = true;
+                setItemsDate(prevShiftDate);
+              }}
             >
-              ⏮️ Previous Shift ({formatShortDate(prevShiftDate)})
+              ⏮️ Yesterday ({formatShortDate(prevShiftDate)})
             </button>
             <button
               type="button"
               className={`${styles.dateBtn} ${itemsDate === activeShiftDate ? styles.dateBtnActive : ''}`}
-              onClick={() => setItemsDate(activeShiftDate)}
+              onClick={() => {
+                userPickedDateRef.current = true;
+                setItemsDate(activeShiftDate);
+              }}
             >
               📅 Active Shift ({formatShortDate(activeShiftDate)})
             </button>
+            {isEditor && (
+              <>
+                <input
+                  type="date"
+                  className={styles.dateInput}
+                  value={itemsDate}
+                  max={todayCal}
+                  onChange={e => {
+                    if (e.target.value) {
+                      userPickedDateRef.current = true;
+                      setItemsDate(e.target.value);
+                    }
+                  }}
+                  title="Choose custom date"
+                  aria-label="Target sales date"
+                />
+                <button
+                  type="button"
+                  className={styles.dateBtn}
+                  style={{ marginLeft: 'auto', background: 'rgba(255, 23, 68, 0.1)', color: 'var(--danger)', borderColor: 'rgba(255, 23, 68, 0.3)' }}
+                  onClick={handleClearSalesForDate}
+                  title="Delete sales data for selected date"
+                >
+                  🗑️ Delete Sales for {formatShortDate(itemsDate)}
+                </button>
+              </>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* Audit Date selector when Month-End Audit file is staged */}
+      {audit && (
+        <div className={styles.dateSection}>
+          <div className={styles.dateHeader}>
+            <span className={styles.dateLabel}>📋 Month-End Audit Date</span>
+            <span className={styles.dateHint}>Select the closing date this audit count applies to:</span>
+          </div>
+          <div className={styles.dateButtonGroup}>
             <input
               type="date"
               className={styles.dateInput}
-              value={itemsDate}
+              value={auditDate}
+              min={!isEditor ? prevShiftDate : undefined}
               max={todayCal}
-              onChange={e => e.target.value && setItemsDate(e.target.value)}
-              title="Choose custom date"
-              aria-label="Target sales date"
+              onChange={e => e.target.value && setAuditDate(e.target.value)}
+              aria-label="Audit date"
             />
-            <button
-              type="button"
-              className={styles.dateBtn}
-              style={{ marginLeft: 'auto', background: 'rgba(255, 23, 68, 0.1)', color: 'var(--danger)', borderColor: 'rgba(255, 23, 68, 0.3)' }}
-              onClick={handleClearSalesForDate}
-              title="Delete sales data for selected date"
-            >
-              🗑️ Delete Sales for {formatShortDate(itemsDate)}
-            </button>
           </div>
         </div>
       )}
@@ -452,6 +569,7 @@ export default function UploadPage() {
               setUsage(null);
               setAudit(null);
               setMessage(null);
+              userPickedDateRef.current = false;
             }}
           >
             ✕ Clear selected files
@@ -514,9 +632,11 @@ export default function UploadPage() {
             </div>
 
             <div className={styles.factBox}>
-              <span className={styles.factLabel}>Sales Date</span>
+              <span className={styles.factLabel}>Sales Date{isMultiDaySummary ? 's' : ''}</span>
               <strong className={styles.factValue}>
-                {effectiveDate || '—'}
+                {isMultiDaySummary && summary?.dates.length
+                  ? `${summary.dailySummaries?.length} days (${formatShortDate(summary.dates[0])} – ${formatShortDate(summary.dates[summary.dates.length - 1])})`
+                  : effectiveDate || '—'}
               </strong>
             </div>
 

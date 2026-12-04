@@ -9,7 +9,7 @@ import styles from './flavours.module.css';
 
 type Size = {
   id: string; name: string; grams_ice_cream: number; grams_gelato: number;
-  match_words: string; sort_order: number; is_active: boolean;
+  sort_order: number; is_active: boolean;
 };
 type Store = { id: string; name: string };
 type Props = {
@@ -23,7 +23,6 @@ export function BRSettings({ canEdit, flavours, part, onChanged, currentTares }:
   const [supabase] = useState(() => createClient());
   const [sizes, setSizes] = useState<Size[]>([]);
   const [edits, setEdits] = useState<Record<string, Partial<Record<keyof Size, string>>>>({});
-  const [newSize, setNewSize] = useState({ name: '', ic: '', gel: '' });
   const [stores, setStores] = useState<Store[]>([]);
   const [storeId, setStoreId] = useState('');
   const [lines, setLines] = useState<BRSalesLine[]>([]);
@@ -31,8 +30,6 @@ export function BRSettings({ canEdit, flavours, part, onChanged, currentTares }:
   const [view, setView] = useState<'none' | 'matched' | 'skipped' | 'all'>('none');
   const [search, setSearch] = useState('');
   const [catFilter, setCatFilter] = useState('all');
-  const [skipWords, setSkipWords] = useState<string | null>(null);
-  const [skipEdit, setSkipEdit] = useState<string | null>(null);
   const [pick, setPick] = useState<Record<string, { item: string; size: string }>>({});
   const [msg, setMsg] = useState<{ text: string; ok: boolean } | null>(null);
   const [sizesErr, setSizesErr] = useState<string | null>(null);
@@ -53,30 +50,7 @@ export function BRSettings({ canEdit, flavours, part, onChanged, currentTares }:
     setLines(((data || []) as BRSalesLine[]).map(l => ({ ...l, quantity: Number(l.quantity), grams: Number(l.grams) })));
   }, [supabase, storeId]);
 
-  const loadSkip = useCallback(async () => {
-    try {
-      const { data, error } = await supabase.from('br_settings').select('skip_words').eq('brand_id', BR_BRAND_ID).maybeSingle();
-      if (!error && data) {
-        setSkipWords(data.skip_words ?? '');
-      } else {
-        setSkipWords('cone, waffle, cake, stick, bar, water, soda, dip');
-      }
-    } catch {
-      setSkipWords('cone, waffle, cake, stick, bar, water, soda, dip');
-    }
-  }, [supabase]);
-
-  const saveSkip = async () => {
-    if (skipEdit === null) return;
-    const { error } = await supabase.from('br_settings').upsert({ brand_id: BR_BRAND_ID, skip_words: skipEdit, updated_at: new Date().toISOString() });
-    if (error) { notify('Could not save: ' + error.message, false); return; }
-    setSkipEdit(null);
-    notify('Skip words saved');
-    loadSkip(); loadLines();
-  };
-
   useEffect(() => {
-    loadSkip();
     loadSizes();
     supabase.from('stores').select('id, name').eq('brand_id', BR_BRAND_ID).eq('is_active', true).order('name')
       .then(({ data }) => { setStores(data || []); setStoreId(s => s || data?.[0]?.id || ''); });
@@ -93,14 +67,12 @@ export function BRSettings({ canEdit, flavours, part, onChanged, currentTares }:
     if (!e) return;
     const ic = Number(val(z, 'grams_ice_cream')), gel = Number(val(z, 'grams_gelato'));
     if (!(ic >= 0) || !(gel >= 0) || isNaN(ic) || isNaN(gel)) { notify('Grams must be 0 or more', false); return; }
-    const name = val(z, 'name').trim();
-    if (!name) { notify('Size needs a name', false); return; }
     const { error } = await supabase.from('br_serving_sizes').update({
-      name, grams_ice_cream: ic, grams_gelato: gel, match_words: val(z, 'match_words'), updated_at: new Date().toISOString(),
+      grams_ice_cream: ic, grams_gelato: gel, updated_at: new Date().toISOString(),
     }).eq('id', z.id);
     if (error) { notify('Could not save: ' + error.message, false); return; }
     setEdits(x => { const n = { ...x }; delete n[z.id]; return n; });
-    notify(`${name} saved`);
+    notify(`${z.name} saved`);
     loadSizes(); loadLines();
   };
 
@@ -110,25 +82,13 @@ export function BRSettings({ canEdit, flavours, part, onChanged, currentTares }:
     if (error) notify('Could not update: ' + error.message, false); else { loadSizes(); loadLines(); }
   };
 
-  const addSize = async () => {
-    const name = newSize.name.trim(), ic = Number(newSize.ic), gel = newSize.gel.trim() === '' ? ic : Number(newSize.gel);
-    if (!name || !(ic > 0) || !(gel > 0)) { notify('Enter a name and grams', false); return; }
-    const { error } = await supabase.from('br_serving_sizes').insert({
-      brand_id: BR_BRAND_ID, name, grams_ice_cream: ic, grams_gelato: gel,
-      match_words: name.split(/\s+/)[0].toLowerCase(), sort_order: sizes.length + 1,
-    });
-    if (error) { notify('Could not add: ' + error.message, false); return; }
-    setNewSize({ name: '', ic: '', gel: '' });
-    notify(`${name} added`);
-    loadSizes();
-  };
-
   // ---------- matching ----------
   const saveMatch = async (l: BRSalesLine, ignore: boolean) => {
     const p = pick[l.sales_key] || { item: l.item_id || '', size: l.size_id || '' };
     if (!ignore && (!p.item || !p.size)) { notify('Pick the flavour and the size', false); return; }
+    const salesKey = l.sales_key.trim().toLowerCase();
     const { error } = await supabase.from('br_sales_map').upsert({
-      brand_id: BR_BRAND_ID, sales_key: l.sales_key,
+      brand_id: BR_BRAND_ID, sales_key: salesKey,
       item_id: ignore ? null : p.item, size_id: ignore ? null : p.size, is_ignored: ignore,
       updated_at: new Date().toISOString(),
     }, { onConflict: 'brand_id,sales_key' });
@@ -138,7 +98,8 @@ export function BRSettings({ canEdit, flavours, part, onChanged, currentTares }:
   };
 
   const clearMatch = async (l: BRSalesLine) => {
-    const { error } = await supabase.from('br_sales_map').delete().eq('brand_id', BR_BRAND_ID).eq('sales_key', l.sales_key);
+    const salesKey = l.sales_key.trim().toLowerCase();
+    const { error } = await supabase.from('br_sales_map').delete().eq('brand_id', BR_BRAND_ID).eq('sales_key', salesKey);
     if (error) notify('Could not clear: ' + error.message, false); else loadLines();
   };
 
@@ -180,23 +141,22 @@ export function BRSettings({ canEdit, flavours, part, onChanged, currentTares }:
       <div className={styles.card}>
         <h2 className={styles.tierTitle}>Serving sizes <span className={styles.count}>grams of ice cream per item sold</span></h2>
         <p className={styles.subtitle} style={{ marginTop: 0 }}>
-          Gelato flavours use the gelato grams. &ldquo;Rista words&rdquo; = words in the Rista item name that mean this size (comma separated).
+          Gelato flavours use the gelato grams. Size names are locked to match built-in Rista rules; adjust grams as needed.
         </p>
         <div style={{ overflowX: 'auto' }}>
           <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '0.9rem' }}>
             <thead><tr>
               <th style={td} align="left">Size</th><th style={td} align="left">Ice cream g</th><th style={td} align="left">Gelato g</th>
-              <th style={td} align="left">Rista words</th><th style={td}></th>
+              <th style={td}></th>
             </tr></thead>
             <tbody>
               {sizes.map(z => (
                 <tr key={z.id} className={z.is_active ? '' : styles.off}>
                   {canEdit ? (
                     <>
-                      <td style={td}><input className={styles.search} style={{ minWidth: 0, width: 150 }} value={val(z, 'name')} onChange={e => setVal(z, 'name', e.target.value)} /></td>
+                      <td style={td}><strong>{z.name}</strong>{!z.is_active && ' (off)'}</td>
                       <td style={td}><input className={styles.search} style={num} type="number" min="0" value={val(z, 'grams_ice_cream')} onChange={e => setVal(z, 'grams_ice_cream', e.target.value)} /></td>
                       <td style={td}><input className={styles.search} style={num} type="number" min="0" value={val(z, 'grams_gelato')} onChange={e => setVal(z, 'grams_gelato', e.target.value)} /></td>
-                      <td style={td}><input className={styles.search} style={{ minWidth: 0, width: 150 }} value={val(z, 'match_words')} onChange={e => setVal(z, 'match_words', e.target.value)} /></td>
                       <td style={{ ...td, whiteSpace: 'nowrap' }}>
                         {edits[z.id] && <button className={styles.primary} onClick={() => saveSize(z)}>Save</button>}{' '}
                         <button className={z.is_active ? styles.danger : styles.secondary} onClick={() => toggleSize(z)}>{z.is_active ? 'Switch off' : 'Switch on'}</button>
@@ -204,8 +164,8 @@ export function BRSettings({ canEdit, flavours, part, onChanged, currentTares }:
                     </>
                   ) : (
                     <>
-                      <td style={td}>{z.name}{!z.is_active && ' (off)'}</td><td style={td}>{z.grams_ice_cream} g</td>
-                      <td style={td}>{z.grams_gelato} g</td><td style={td}>{z.match_words}</td><td style={td}></td>
+                      <td style={td}><strong>{z.name}</strong>{!z.is_active && ' (off)'}</td><td style={td}>{z.grams_ice_cream} g</td>
+                      <td style={td}>{z.grams_gelato} g</td><td style={td}></td>
                     </>
                   )}
                 </tr>
@@ -213,14 +173,6 @@ export function BRSettings({ canEdit, flavours, part, onChanged, currentTares }:
             </tbody>
           </table>
         </div>
-        {canEdit && (
-          <div className={styles.formGrid} style={{ marginTop: '0.75rem' }}>
-            <label className={styles.field}>New size<input value={newSize.name} placeholder="e.g. Kids Scoop" onChange={e => setNewSize({ ...newSize, name: e.target.value })} /></label>
-            <label className={styles.field}>Ice cream g<input type="number" min="1" value={newSize.ic} onChange={e => setNewSize({ ...newSize, ic: e.target.value })} /></label>
-            <label className={styles.field}>Gelato g<input type="number" min="1" value={newSize.gel} placeholder="same" onChange={e => setNewSize({ ...newSize, gel: e.target.value })} /></label>
-            <button className={styles.secondary} onClick={addSize}>+ Add size</button>
-          </div>
-        )}
       </div>
 
       <div className={styles.card}>
@@ -228,22 +180,6 @@ export function BRSettings({ canEdit, flavours, part, onChanged, currentTares }:
         <p className={styles.subtitle} style={{ marginTop: 0 }}>
           1 packed box = {FULL_BOX_GRAMS} g of ice cream (ice cream and gelato). Empty box = {EMPTY_BOX_GRAMS} g — taken off the open box weight automatically.
         </p>
-      </div>
-
-      <div className={styles.card}>
-        <h2 className={styles.tierTitle}>Not from bulk boxes <span className={styles.count}>Rista lines with these words are skipped</span></h2>
-        <p className={styles.subtitle} style={{ marginTop: 0 }}>
-          Sealed packs, cakes, stick bars, cones… don&apos;t come out of your bulk boxes, so they are not counted.
-          Comma separated, whole words (&ldquo;cake&rdquo; does not skip &ldquo;cheesecake&rdquo;). A single symbol like @ skips any line containing it.
-        </p>
-        {canEdit ? (
-          <div className={styles.formGrid}>
-            <label className={styles.field} style={{ gridColumn: '1 / -1' }}>Skip words
-              <input value={skipEdit ?? skipWords ?? ''} onChange={e => setSkipEdit(e.target.value)} placeholder="e.g. cone, waffle, cake, stick, bar" />
-            </label>
-            {skipEdit !== null && <button className={styles.primary} onClick={saveSkip}>Save skip words</button>}
-          </div>
-        ) : <p className={styles.subtitle}>{skipWords || '—'}</p>}
       </div>
       </>}
 

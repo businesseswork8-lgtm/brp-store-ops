@@ -6,7 +6,8 @@ import { createClient } from '@/lib/supabase/client';
 import { istDate, addDays, displayDate, shortDate, formatDateTime, isLateNightShift } from '@/lib/dates';
 import { Frequency, isDue } from '@/lib/stock/schedule';
 import styles from './super-admin.module.css';
-import { BR_BRAND_ID, grams, repairLateNightBRCounts } from '@/lib/br';
+import { BR_BRAND_ID, computeBRAllowance, grams, isRollCakeItem, repairLateNightBRCounts } from '@/lib/br';
+import { canEditStore, filterStoresForProfile, MyProfile } from '@/lib/hooks/useActiveStore';
 
 type StoreRow = {
   id: string;
@@ -56,7 +57,9 @@ export default function AllStoresPage() {
   const [supabase] = useState(() => createClient());
   const [rows, setRows] = useState<StoreRow[]>([]);
   const [loading, setLoading] = useState(true);
+  const [profile, setProfile] = useState<MyProfile | null>(null);
   const [isSuperAdmin, setIsSuperAdmin] = useState(false);
+  const [canEdit, setCanEdit] = useState(false);
   const [showPilotManager, setShowPilotManager] = useState(false);
   const [showInactive, setShowInactive] = useState(false);
   const [togglingId, setTogglingId] = useState<string | null>(null);
@@ -68,14 +71,19 @@ export default function AllStoresPage() {
 
   const load = useCallback(async () => {
     setLoading(true);
+    let currentProf: MyProfile | null = null;
     const { data: { user } } = await supabase.auth.getUser();
     if (user) {
-      const { data: prof } = await supabase.from('profiles').select('role').eq('id', user.id).maybeSingle();
-      setIsSuperAdmin(prof?.role === 'super_admin');
+      const { data: prof } = await supabase.from('profiles').select('id, role, full_name, store_access, can_edit').eq('id', user.id).maybeSingle();
+      currentProf = prof as MyProfile | null;
+      setProfile(currentProf);
+      setIsSuperAdmin(currentProf?.role === 'super_admin');
+      setCanEdit(canEditStore(currentProf, null));
     }
 
-    const { data: stores } = await supabase.from('stores').select('id, name, brand_id, is_active, brands(name)').order('name');
-    const out = await Promise.all((stores || []).map(async st => {
+    const { data: storesRaw } = await supabase.from('stores').select('id, name, brand_id, is_active, brands(name)').order('name');
+    const stores = filterStoresForProfile((storesRaw || []) as unknown as Array<{ id: string; name: string; brand_id: string; is_active: boolean; brands?: { name: string } }>, currentProf);
+    const out = await Promise.all(stores.map(async st => {
       if (st.brand_id === BR_BRAND_ID) {
         await repairLateNightBRCounts(supabase, st.id);
       }
@@ -92,13 +100,18 @@ export default function AllStoresPage() {
         supabase.from('daily_cash_tally').select('tally_type, total_amount, created_at').eq('store_id', st.id).eq('entry_date', selectedDate),
         supabase.from('daily_sales_summary').select('net_sales, cash_amount, has_summary, has_items, created_at').eq('store_id', st.id).eq('entry_date', selectedDate).maybeSingle(),
         supabase.from('rista_consumption_uploads').select('id, created_at').eq('store_id', st.id).lte('date_from', selectedDate).gte('date_to', selectedDate).order('created_at', { ascending: false }).limit(1),
-        supabase.from('items').select('id, count_frequency, item_categories!inner(brand_id)')
-          .eq('is_active', true).eq('item_categories.brand_id', st.brand_id).neq('count_frequency', 'none'),
+        supabase.from('items').select('id, count_frequency, allowance_percent, tasting_allowance_grams, item_categories!inner(brand_id)')
+          .eq('is_active', true).eq('item_categories.brand_id', st.brand_id),
         supabase.from('stock_counts').select('item_id, count_date, created_at, updated_at').eq('store_id', st.id)
           .lte('count_date', selectedDate).gte('count_date', addDays(selectedDate, -62)).order('count_date', { ascending: false }).limit(5000),
         supabase.rpc('stock_variance_report', { p_store_id: st.id, p_from: null, p_to: selectedDate }),
         supabase.from('daily_cash_transactions').select('tx_type, amount').eq('store_id', st.id).eq('entry_date', selectedDate),
       ]);
+
+      const itemMetaById = new Map<string, { allowance_percent?: number | null; tasting_allowance_grams?: number | null }>();
+      (items || []).forEach((it: { id: string; allowance_percent?: number | null; tasting_allowance_grams?: number | null }) => {
+        itemMetaById.set(it.id, it);
+      });
 
       let br: StoreRow['br'];
       if (st.brand_id === BR_BRAND_ID) {
@@ -108,6 +121,9 @@ export default function AllStoresPage() {
         ]);
 
         const rep = (repDay || []) as {
+          item_id: string;
+          flavour: string;
+          range_name: string;
           opening: number | null;
           closing: number | null;
           sold: number;
@@ -133,18 +149,29 @@ export default function AllStoresPage() {
         const openingGrams = openWeighed.reduce((sum, w) => sum + Number(w.grams || 0), 0);
         const activeGrams = closingGrams > 0 ? closingGrams : openingGrams;
 
+        const hasItemsSales = Boolean(sales?.has_items);
         let overCount = 0;
         let totalShortageGrams = 0;
-        rep.forEach(r => {
-          const isCounted = r.opening !== null && r.closing !== null;
-          const allow = Math.max(20, Number(r.allowance) > 0 ? Number(r.allowance) : Math.round(Number(r.sold || 0) * 0.05));
-          const gap = Number(r.gap || 0);
-          const netShortage = gap - allow;
-          if (isCounted && netShortage >= 50) {
-            overCount += 1;
-            totalShortageGrams += netShortage;
-          }
-        });
+        if (hasItemsSales) {
+          rep.forEach(r => {
+            const isCounted = r.opening !== null && r.closing !== null;
+            if (!isCounted || r.status === 'NO_SALES') return;
+            const meta = itemMetaById.get(r.item_id);
+            const allow = computeBRAllowance({
+              soldGrams: Number(r.sold || 0),
+              allowancePercent: meta?.allowance_percent,
+              tastingAllowanceGrams: meta?.tasting_allowance_grams,
+              isRollCake: isRollCakeItem(r.flavour, r.range_name),
+              days: 1,
+            });
+            const gap = Number(r.gap || 0);
+            const netShortage = gap - allow;
+            if (netShortage > 0) {
+              overCount += 1;
+              totalShortageGrams += netShortage;
+            }
+          });
+        }
 
         br = {
           flavours: rep.length,
@@ -152,10 +179,10 @@ export default function AllStoresPage() {
           openedTime: latestOpenIso ? formatDateTime(latestOpenIso) : null,
           closed: closeWeighed.length,
           closedTime: latestCloseIso ? formatDateTime(latestCloseIso) : null,
-          itemsUploaded: Boolean(sales?.has_items),
+          itemsUploaded: hasItemsSales,
           over: overCount,
           shortageGrams: totalShortageGrams,
-          checked: Boolean(sales?.has_items) && rep.some(x => x.opening !== null && x.closing !== null),
+          checked: hasItemsSales && rep.some(x => x.opening !== null && x.closing !== null),
           totalKg: activeGrams > 0 ? Math.round(activeGrams / 1000) : undefined,
         };
       }
@@ -173,14 +200,18 @@ export default function AllStoresPage() {
         }
       });
 
-      const due = (items || []).filter(i => isDue(i.count_frequency as Frequency, last[i.id] || null, selectedDate));
-      const rep = (report || []) as { status: string; variance_amount: number }[];
-      const okRows = rep.filter(r => RELIABLE.has(r.status));
+      const due = (items || [])
+        .filter(i => i.count_frequency && i.count_frequency !== 'none')
+        .filter(i => isDue(i.count_frequency as Frequency, last[i.id] || null, selectedDate));
+      const rep = (report || []) as { status: string; variance_amount: number; closing_date: string }[];
+      const okRows = rep.filter(r => RELIABLE.has(r.status) && r.closing_date === selectedDate);
       const mCash = cash?.find(c => c.tally_type === 'morning');
       const eCash = cash?.find(c => c.tally_type === 'evening');
       const morningAmt = mCash ? Number(mCash.total_amount) : null;
       const eveningAmt = eCash ? Number(eCash.total_amount) : null;
-      const posCashAmt = sales && sales.cash_amount !== null && sales.cash_amount !== undefined ? Number(sales.cash_amount) : null;
+      const posCashAmt = sales && sales.has_summary !== false && sales.cash_amount !== null && sales.cash_amount !== undefined
+        ? Number(sales.cash_amount)
+        : null;
       const expTotal = (cashTxs || []).filter(t => t.tx_type === 'expense').reduce((sum, t) => sum + Number(t.amount || 0), 0);
       const depTotal = (cashTxs || []).filter(t => t.tx_type === 'bank_deposit').reduce((sum, t) => sum + Number(t.amount || 0), 0);
 
@@ -224,7 +255,7 @@ export default function AllStoresPage() {
         usageTime: usage?.[0]?.created_at ? formatDateTime(usage[0].created_at) : null,
         short: okRows.filter(r => Number(r.variance_amount) < 0).reduce((t, r) => t + Number(r.variance_amount), 0),
         excess: okRows.filter(r => Number(r.variance_amount) > 0).reduce((t, r) => t + Number(r.variance_amount), 0),
-        problems: rep.filter(r => r.status === 'CHECK_RECEIVED').length,
+        problems: rep.filter(r => r.status === 'CHECK_RECEIVED' && r.closing_date === selectedDate).length,
         br,
       } as StoreRow;
     }));
@@ -500,28 +531,46 @@ export default function AllStoresPage() {
                         )}
                         {r.cashStatus === 'SHORT' && r.cashDiff !== null && (
                           <div>
-                            <Link
-                              href={`/store/cash-tally?date=${selectedDate}`}
-                              onClick={() => selectStoreInStorage(r.id)}
-                              className={styles.badgeDanger}
-                              style={{ textDecoration: 'none' }}
-                              title={`Counted: ${inr(r.eveningCash!)}, Expected: ${inr(r.expectedCash!)} (Short by ${inr(Math.abs(r.cashDiff))})`}
-                            >
-                              ⚠ Cash Short: -{inr(Math.abs(r.cashDiff))}
-                            </Link>
+                            {canEditStore(profile, r.id) ? (
+                              <Link
+                                href={`/store/cash-tally?date=${selectedDate}`}
+                                onClick={() => selectStoreInStorage(r.id)}
+                                className={styles.badgeDanger}
+                                style={{ textDecoration: 'none' }}
+                                title={`Counted: ${inr(r.eveningCash!)}, Expected: ${inr(r.expectedCash!)} (Short by ${inr(Math.abs(r.cashDiff))})`}
+                              >
+                                ⚠ Cash Short: -{inr(Math.abs(r.cashDiff))}
+                              </Link>
+                            ) : (
+                              <span
+                                className={styles.badgeDanger}
+                                title={`Counted: ${inr(r.eveningCash!)}, Expected: ${inr(r.expectedCash!)} (Short by ${inr(Math.abs(r.cashDiff))})`}
+                              >
+                                ⚠ Cash Short: -{inr(Math.abs(r.cashDiff))}
+                              </span>
+                            )}
                           </div>
                         )}
                         {r.cashStatus === 'EXTRA' && r.cashDiff !== null && (
                           <div>
-                            <Link
-                              href={`/store/cash-tally?date=${selectedDate}`}
-                              onClick={() => selectStoreInStorage(r.id)}
-                              className={styles.badgeWarning}
-                              style={{ textDecoration: 'none' }}
-                              title={`Counted: ${inr(r.eveningCash!)}, Expected: ${inr(r.expectedCash!)} (Extra by ${inr(r.cashDiff)})`}
-                            >
-                              Extra Cash: +{inr(r.cashDiff)}
-                            </Link>
+                            {canEditStore(profile, r.id) ? (
+                              <Link
+                                href={`/store/cash-tally?date=${selectedDate}`}
+                                onClick={() => selectStoreInStorage(r.id)}
+                                className={styles.badgeWarning}
+                                style={{ textDecoration: 'none' }}
+                                title={`Counted: ${inr(r.eveningCash!)}, Expected: ${inr(r.expectedCash!)} (Extra by ${inr(r.cashDiff)})`}
+                              >
+                                Extra Cash: +{inr(r.cashDiff)}
+                              </Link>
+                            ) : (
+                              <span
+                                className={styles.badgeWarning}
+                                title={`Counted: ${inr(r.eveningCash!)}, Expected: ${inr(r.expectedCash!)} (Extra by ${inr(r.cashDiff)})`}
+                              >
+                                Extra Cash: +{inr(r.cashDiff)}
+                              </span>
+                            )}
                           </div>
                         )}
                         {r.br ? (
@@ -604,15 +653,24 @@ export default function AllStoresPage() {
                       )}
                       {r.cashStatus === 'SHORT' && r.cashDiff !== null && (
                         <div style={{ marginTop: '0.35rem' }}>
-                          <Link
-                            href={`/store/cash-tally?date=${selectedDate}`}
-                            onClick={() => selectStoreInStorage(r.id)}
-                            className={styles.badgeDanger}
-                            style={{ textDecoration: 'none', display: 'inline-block' }}
-                            title="Click to view denomination count and shift expenses"
-                          >
-                            💵 Cash: -{inr(Math.abs(r.cashDiff))}
-                          </Link>
+                          {canEditStore(profile, r.id) ? (
+                            <Link
+                              href={`/store/cash-tally?date=${selectedDate}`}
+                              onClick={() => selectStoreInStorage(r.id)}
+                              className={styles.badgeDanger}
+                              style={{ textDecoration: 'none', display: 'inline-block' }}
+                              title="Click to view denomination count and shift expenses"
+                            >
+                              💵 Cash: -{inr(Math.abs(r.cashDiff))}
+                            </Link>
+                          ) : (
+                            <span
+                              className={styles.badgeDanger}
+                              style={{ display: 'inline-block' }}
+                            >
+                              💵 Cash: -{inr(Math.abs(r.cashDiff))}
+                            </span>
+                          )}
                         </div>
                       )}
                       {r.cashStatus === 'MATCH' && (
@@ -627,15 +685,17 @@ export default function AllStoresPage() {
                     {/* QUICK ACTIONS */}
                     <td>
                       <div style={{ display: 'flex', gap: '0.45rem', flexWrap: 'wrap' }}>
-                        <Link
-                          href={`/store/cash-tally?date=${selectedDate}`}
-                          className={styles.secondaryButton}
-                          style={{ padding: '0.4rem 0.75rem', fontSize: '0.8rem', textDecoration: 'none' }}
-                          onClick={() => selectStoreInStorage(r.id)}
-                          title="View or edit cash drawer & expenses"
-                        >
-                          💰 Cash
-                        </Link>
+                        {canEdit && (
+                          <Link
+                            href={`/store/cash-tally?date=${selectedDate}`}
+                            className={styles.secondaryButton}
+                            style={{ padding: '0.4rem 0.75rem', fontSize: '0.8rem', textDecoration: 'none' }}
+                            onClick={() => selectStoreInStorage(r.id)}
+                            title="View or edit cash drawer & expenses"
+                          >
+                            💰 Cash
+                          </Link>
+                        )}
                         <Link
                           href={`/super-admin/stock-report?date=${selectedDate}`}
                           className={styles.primaryButton}

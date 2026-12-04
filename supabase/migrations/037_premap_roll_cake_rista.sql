@@ -24,7 +24,7 @@ WITH mappings(sales_key, item_code, size_name) AS (
 INSERT INTO br_sales_map (brand_id, sales_key, item_id, size_id)
 SELECT
   '22222222-2222-2222-2222-222222222222'::uuid,
-  m.sales_key,
+  lower(btrim(m.sales_key)),
   i.id,
   z.id
 FROM mappings m

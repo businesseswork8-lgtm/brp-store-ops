@@ -33,20 +33,38 @@ export function BRCount() {
   const [saving, setSaving] = useState(false);
   const [toast, setToast] = useState<{ message: string; type: 'success' | 'error' } | null>(null);
 
-  const debounceTimers = useRef<Record<string, NodeJS.Timeout>>({});
+  const debounceTimers = useRef<Record<string, ReturnType<typeof setTimeout>>>({});
   const staffRef = useRef(staff);
   staffRef.current = staff;
   const hasInitializedSession = useRef(false);
+  const prevStoreIdRef = useRef<string | null>(null);
+  const dirtyKeysRef = useRef<Set<string>>(new Set());
 
-  // istDate() already honours the 6:00 AM IST late-night shift cutoff
+  // Pin shift date per store session so counting across 6:00 AM doesn't split one weigh
   const isLateNight = isLateNightShift();
-  const today = istDate();
+  const [today, setToday] = useState(() => istDate());
 
   const [lastSavedTimes, setLastSavedTimes] = useState<Record<Session, string | null>>({ opening: null, closing: null });
 
   const load = useCallback(async () => {
     if (!store) return;
     setLoading(true);
+    const storeChanged = prevStoreIdRef.current !== store.id;
+    let activeDate = today;
+    if (storeChanged) {
+      prevStoreIdRef.current = store.id;
+      Object.values(debounceTimers.current).forEach(clearTimeout);
+      debounceTimers.current = {};
+      dirtyKeysRef.current.clear();
+      hasInitializedSession.current = false;
+      activeDate = istDate();
+      setToday(activeDate);
+      setStaff('');
+      staffRef.current = '';
+      setEntries({ opening: {}, closing: {} });
+      setSaved({ opening: new Set(), closing: new Set() });
+    }
+
     await repairLateNightBRCounts(supabase, store.id);
     const [{ data: st }, { data: rows }, { data: counts }] = await Promise.all([
       supabase.from('staff_members').select('id, name').eq('store_id', store.id).eq('is_active', true).order('name'),
@@ -55,7 +73,7 @@ export function BRCount() {
         .eq('is_active', true).eq('item_categories.brand_id', store.brand_id).eq('item_categories.is_flavour', true)
         .order('name'),
       supabase.from('br_flavour_counts').select('item_id, count_date, session, unopened_boxes, open_box_gross, grams, staff_member_id, created_at, updated_at')
-        .eq('store_id', store.id).gte('count_date', addDays(today, -1)).lte('count_date', today),
+        .eq('store_id', store.id).gte('count_date', addDays(activeDate, -1)).lte('count_date', activeDate),
     ]);
     const list = ((rows || []) as unknown as Flavour[])
       .map(f => ({ ...f, tare_grams: Number(f.tare_grams) || EMPTY_BOX_GRAMS, full_box_grams: f.full_box_grams === null ? null : Number(f.full_box_grams) }))
@@ -67,7 +85,7 @@ export function BRCount() {
     const lnB: Record<string, BoxEntry> = {};
     let savedStaff = '';
     (counts || []).forEach(c => {
-      if (c.count_date === today) {
+      if (c.count_date === activeDate) {
         const ses = c.session as Session;
         e[ses][c.item_id] = { unopened: String(c.unopened_boxes ?? 0), openGross: Number(c.open_box_gross) > 0 ? String(c.open_box_gross) : '' };
         s[ses].add(c.item_id);
@@ -85,10 +103,17 @@ export function BRCount() {
     if (savedStaff && !staffRef.current) setStaff(savedStaff);
     else if ((st || []).length === 1 && !staffRef.current) setStaff((st || [])[0].id);
     setFlavours(list);
-    setEntries(prev => ({
-      opening: { ...e.opening, ...prev.opening },
-      closing: { ...e.closing, ...prev.closing },
-    }));
+    setEntries(prev => {
+      if (storeChanged) return e;
+      const mergedOpen = { ...e.opening };
+      const mergedClose = { ...e.closing };
+      dirtyKeysRef.current.forEach(key => {
+        const [ses, itemId] = key.split(':') as [Session, string];
+        if (ses === 'opening' && prev.opening[itemId]) mergedOpen[itemId] = prev.opening[itemId];
+        if (ses === 'closing' && prev.closing[itemId]) mergedClose[itemId] = prev.closing[itemId];
+      });
+      return { opening: mergedOpen, closing: mergedClose };
+    });
     setSaved(s);
     setLastSavedTimes(times);
     setLastNight(ln);
@@ -110,18 +135,54 @@ export function BRCount() {
 
   const cur = entries[session];
 
-  // Auto-save a single item to Supabase as soon as entered or on blur
-  const autoSaveItem = async (f: Flavour, entryOverride?: BoxEntry) => {
+  // Auto-save a single item to Supabase as soon as entered or on blur (or delete if cleared)
+  const autoSaveItem = async (f: Flavour, entryOverride?: BoxEntry, isExplicitBlur = false) => {
     if (!store) return;
+    if (isExplicitBlur && debounceTimers.current[f.id]) {
+      clearTimeout(debounceTimers.current[f.id]);
+      delete debounceTimers.current[f.id];
+    }
+    const b = entryOverride || cur[f.id] || EMPTY;
+
+    if (boxEntryEmpty(b)) {
+      if (saved[session].has(f.id)) {
+        setSavingId(f.id);
+        try {
+          const { error } = await supabase
+            .from('br_flavour_counts')
+            .delete()
+            .eq('store_id', store.id)
+            .eq('item_id', f.id)
+            .eq('count_date', today)
+            .eq('session', session);
+          if (error) {
+            showToast(`Could not clear ${f.name}: ${error.message}`, 'error');
+          } else {
+            dirtyKeysRef.current.delete(`${session}:${f.id}`);
+            setSaved(prev => {
+              const next = new Set(prev[session]);
+              next.delete(f.id);
+              return { ...prev, [session]: next };
+            });
+          }
+        } finally {
+          setSavingId(null);
+        }
+      }
+      return;
+    }
+
     const currentStaff = staffRef.current;
     if (!currentStaff) {
       showToast('Select who is weighing at the top to enable auto-save', 'error');
       return;
     }
-    const b = entryOverride || cur[f.id] || EMPTY;
-    if (boxEntryEmpty(b)) return;
-    const r = boxNet(f, b);
-    if (r.error || r.grams === null) return;
+
+    const r = boxNet(f, b, { allowIntegerKg: isExplicitBlur });
+    if (r.error || r.grams === null) {
+      if (r.error && isExplicitBlur) showToast(r.error, 'error');
+      return;
+    }
 
     setSavingId(f.id);
     try {
@@ -141,7 +202,14 @@ export function BRCount() {
 
       if (error) {
         console.error('Auto-save error:', error);
+        showToast(
+          /row-level security/i.test(error.message)
+            ? 'This day is closed for changes. Ask your manager.'
+            : `Could not save ${f.name}: ${error.message}`,
+          'error'
+        );
       } else {
+        dirtyKeysRef.current.delete(`${session}:${f.id}`);
         setSaved(prev => ({
           ...prev,
           [session]: new Set([...prev[session], f.id]),
@@ -149,6 +217,7 @@ export function BRCount() {
       }
     } catch (err) {
       console.error(err);
+      showToast(`Could not save ${f.name}`, 'error');
     } finally {
       setSavingId(null);
     }
@@ -156,12 +225,13 @@ export function BRCount() {
 
   const setEntry = (f: Flavour, k: keyof BoxEntry, v: string) => {
     const updated = { ...(cur[f.id] || EMPTY), [k]: v };
+    dirtyKeysRef.current.add(`${session}:${f.id}`);
     setEntries(x => ({ ...x, [session]: { ...x[session], [f.id]: updated } }));
 
-    // Debounced auto-save (800ms) while typing
+    // Debounced auto-save (800ms) while typing — never auto-multiply single digits to kg mid-keystroke
     if (debounceTimers.current[f.id]) clearTimeout(debounceTimers.current[f.id]);
     debounceTimers.current[f.id] = setTimeout(() => {
-      autoSaveItem(f, updated);
+      autoSaveItem(f, updated, false);
     }, 800);
   };
 
@@ -233,7 +303,10 @@ export function BRCount() {
         updated_at: new Date().toISOString(),
       }));
       const { error } = await supabase.from('br_flavour_counts').upsert(rows, { onConflict: 'store_id,item_id,count_date,session' });
-      if (!error) {
+      if (error) {
+        showToast('Could not save zero entries: ' + error.message, 'error');
+      } else {
+        missing.forEach(f => dirtyKeysRef.current.delete(`${session}:${f.id}`));
         setSaved(prev => ({
           ...prev,
           [session]: new Set([...prev[session], ...missing.map(f => f.id)]),
@@ -242,6 +315,7 @@ export function BRCount() {
       }
     } catch (err) {
       console.error(err);
+      showToast('Could not save zero entries', 'error');
     }
   };
 
@@ -285,7 +359,10 @@ export function BRCount() {
 
     if (rowsToSave.length > 0) {
       const { error } = await supabase.from('br_flavour_counts').upsert(rowsToSave, { onConflict: 'store_id,item_id,count_date,session' });
-      if (!error) {
+      if (error) {
+        showToast('Could not copy last night counts: ' + error.message, 'error');
+      } else {
+        flavoursWithLastNight.forEach(f => dirtyKeysRef.current.delete(`opening:${f.id}`));
         setSaved(prev => ({
           ...prev,
           opening: new Set([...prev.opening, ...flavoursWithLastNight.map(f => f.id)]),
@@ -354,7 +431,7 @@ export function BRCount() {
 
       <p className={styles.statusText} style={{ marginBottom: '1rem' }}>
         For each flavour: <strong>Box 1</strong> = how many <strong>packed (sealed) boxes</strong>. <strong>Box 2</strong> = put the <strong>open box / tray</strong> on the scale and type
-        exactly what it shows — <strong>with the box or tray</strong>. The app auto-subtracts {EMPTY_BOX_GRAMS} g for ice cream boxes (1 packed = {FULL_BOX_GRAMS} g) and 310 g for roll cake trays (1 packed = 900 g).
+        exactly what it shows — <strong>with the box or tray</strong>. The app auto-subtracts {EMPTY_BOX_GRAMS} g for ice cream boxes (1 packed = {FULL_BOX_GRAMS} g) and 310 g for roll cake trays (1 packed = 900 g; Iranian Pista Kulfi = 637 g).
         No open box/tray? Leave Box 2 blank. Nothing at all? Enter 0.
       </p>
 
@@ -428,7 +505,7 @@ export function BRCount() {
                           onChange={e => setEntry(f, 'unopened', e.target.value.replace(/[^0-9]/g, ''))}
                           onWheel={e => e.currentTarget.blur()}
                           onKeyDown={e => { if (e.key === 'ArrowUp' || e.key === 'ArrowDown') e.preventDefault(); }}
-                          onBlur={() => autoSaveItem(f)} />
+                          onBlur={() => autoSaveItem(f, cur[f.id] || EMPTY, true)} />
                       </label>
                       <label style={{ display: 'flex', flexDirection: 'column', gap: '0.25rem', fontSize: '0.75rem', color: 'var(--text-secondary)', flex: '2 1 140px', minWidth: 140 }}>
                         Open box on scale (g or kg, with box)
@@ -438,7 +515,7 @@ export function BRCount() {
                           onChange={e => setEntry(f, 'openGross', e.target.value.replace(/[^0-9.]/g, ''))}
                           onWheel={e => e.currentTarget.blur()}
                           onKeyDown={e => { if (e.key === 'ArrowUp' || e.key === 'ArrowDown') e.preventDefault(); }}
-                          onBlur={() => autoSaveItem(f)} />
+                          onBlur={() => autoSaveItem(f, cur[f.id] || EMPTY, true)} />
                       </label>
                     </div>
                     <div style={{ fontSize: '0.85rem', color: r?.error ? 'var(--danger)' : 'var(--text-secondary)' }}>

@@ -4,6 +4,7 @@ import { businessDate, addDays, shortDate, displayDate } from '@/lib/dates';
 import React, { useState, useEffect, useMemo } from 'react';
 import Link from 'next/link';
 import { createClient } from '@/lib/supabase/client';
+import { filterStoresForProfile, MyProfile } from '@/lib/hooks/useActiveStore';
 import styles from '../analytics.module.css';
 
 type Store = { id: string; name: string; code: string };
@@ -17,6 +18,9 @@ type DayRevenue = {
   swiggy: number;
   zomato: number;
   cash: number;
+  upi: number;
+  card: number;
+  other_online: number;
   has_data: boolean;
 };
 
@@ -36,6 +40,8 @@ export default function HistoricalTrendsPage() {
   const activeBusinessDate = businessDate();
 
   const [stores, setStores] = useState<Store[]>([]);
+  const [profile, setProfile] = useState<MyProfile | null>(null);
+  const [profileReady, setProfileReady] = useState(false);
   const [selectedStoreId, setSelectedStoreId] = useState<string>('all');
   const [horizonType, setHorizonType] = useState<HorizonType>('7');
   const [customStartDate, setCustomStartDate] = useState<string>(addDays(activeBusinessDate, -6));
@@ -90,16 +96,26 @@ export default function HistoricalTrendsPage() {
   }, [horizonType, customStartDate, customEndDate, activeBusinessDate]);
 
   useEffect(() => {
-    fetchStores();
+    initMeta();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   useEffect(() => {
-    fetchTrends();
-  }, [selectedStoreId, startDateStr, endDateStr]);
+    if (profileReady) fetchTrends();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [selectedStoreId, startDateStr, endDateStr, profileReady]);
 
-  async function fetchStores() {
+  async function initMeta() {
+    const { data: { user } } = await supabase.auth.getUser();
+    let prof: MyProfile | null = null;
+    if (user) {
+      const { data: p } = await supabase.from('profiles').select('id, role, full_name, store_access, can_edit').eq('id', user.id).single();
+      prof = p as MyProfile | null;
+    }
     const { data } = await supabase.from('stores').select('id, name, code').eq('is_active', true).order('name');
-    if (data) setStores(data);
+    setProfile(prof);
+    if (data) setStores(filterStoresForProfile(data, prof));
+    setProfileReady(true);
   }
 
   async function fetchTrends() {
@@ -124,6 +140,8 @@ export default function HistoricalTrendsPage() {
 
     if (selectedStoreId !== 'all') {
       query = query.eq('store_id', selectedStoreId);
+    } else if (profile?.role === 'admin' && (profile.store_access?.length || 0) > 0) {
+      query = query.in('store_id', profile.store_access!);
     }
 
     const { data, error } = await query;
@@ -140,6 +158,9 @@ export default function HistoricalTrendsPage() {
         swiggy: 0,
         zomato: 0,
         cash: 0,
+        upi: 0,
+        card: 0,
+        other_online: 0,
         has_data: false,
       });
     });
@@ -158,6 +179,9 @@ export default function HistoricalTrendsPage() {
           item.swiggy += Number(row.swiggy_amount || 0);
           item.zomato += Number(row.zomato_amount || 0);
           item.cash += Number(row.cash_amount || 0);
+          item.upi += Number(row.upi_amount || 0);
+          item.card += Number(row.card_amount || 0);
+          item.other_online += Number(row.other_online_amount || 0);
           item.has_data = true;
         }
 
@@ -201,6 +225,9 @@ export default function HistoricalTrendsPage() {
         acc.swiggy += d.swiggy;
         acc.zomato += d.zomato;
         acc.cash += d.cash;
+        acc.upi += d.upi;
+        acc.card += d.card;
+        acc.other_online += d.other_online;
         if (d.has_data) acc.active_days += 1;
         return acc;
       },
@@ -212,6 +239,9 @@ export default function HistoricalTrendsPage() {
         swiggy: 0,
         zomato: 0,
         cash: 0,
+        upi: 0,
+        card: 0,
+        other_online: 0,
         active_days: 0,
       }
     );
@@ -229,11 +259,14 @@ export default function HistoricalTrendsPage() {
   const avgDailyNet = totals.active_days > 0 ? totals.net_sales / totals.active_days : 0;
   const avgOrderValue = totals.total_orders > 0 ? totals.net_sales / totals.total_orders : 0;
 
-  // Channel shares
-  const channelTotal = totals.swiggy + totals.zomato + totals.cash || 1;
+  // Channel shares across all channels (matching Daily Sales)
+  const channelTotal = totals.swiggy + totals.zomato + totals.cash + totals.upi + totals.card + totals.other_online || 1;
   const swiggyPct = Math.round((totals.swiggy / channelTotal) * 100);
   const zomatoPct = Math.round((totals.zomato / channelTotal) * 100);
-  const cashPct = Math.max(0, 100 - swiggyPct - zomatoPct);
+  const cashPct = Math.round((totals.cash / channelTotal) * 100);
+  const upiPct = Math.round((totals.upi / channelTotal) * 100);
+  const cardPct = Math.round((totals.card / channelTotal) * 100);
+  const otherPct = Math.round((totals.other_online / channelTotal) * 100);
 
   return (
     <div className={styles.container}>
@@ -508,10 +541,15 @@ export default function HistoricalTrendsPage() {
           <div style={{ width: `${swiggyPct}%`, background: '#fc8019', transition: 'width 0.4s' }} title={`Swiggy: ${swiggyPct}%`} />
           <div style={{ width: `${zomatoPct}%`, background: '#cb202d', transition: 'width 0.4s' }} title={`Zomato: ${zomatoPct}%`} />
           <div style={{ width: `${cashPct}%`, background: '#00c853', transition: 'width 0.4s' }} title={`Walk-in Cash: ${cashPct}%`} />
+          <div style={{ width: `${upiPct}%`, background: '#5f6bff', transition: 'width 0.4s' }} title={`UPI: ${upiPct}%`} />
+          <div style={{ width: `${cardPct}%`, background: '#9e9eb8', transition: 'width 0.4s' }} title={`Card: ${cardPct}%`} />
+          {totals.other_online > 0 && (
+            <div style={{ width: `${otherPct}%`, background: '#00bcd4', transition: 'width 0.4s' }} title={`Other Online: ${otherPct}%`} />
+          )}
         </div>
 
         {/* Channel Details Grid */}
-        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(200px, 1fr))', gap: '1rem' }}>
+        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(180px, 1fr))', gap: '1rem' }}>
           <div style={{ background: 'rgba(252, 128, 25, 0.08)', border: '1px solid rgba(252, 128, 25, 0.25)', borderRadius: '10px', padding: '1rem' }}>
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '0.35rem' }}>
               <span style={{ fontWeight: 600, color: '#fc8019' }}>Swiggy</span>
@@ -547,6 +585,44 @@ export default function HistoricalTrendsPage() {
               {formatCurrency(totals.cash)}
             </div>
           </div>
+
+          <div style={{ background: 'rgba(95, 107, 255, 0.08)', border: '1px solid rgba(95, 107, 255, 0.25)', borderRadius: '10px', padding: '1rem' }}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '0.35rem' }}>
+              <span style={{ fontWeight: 600, color: '#5f6bff' }}>UPI</span>
+              <span style={{ fontSize: '0.8rem', background: 'rgba(95, 107, 255, 0.2)', padding: '0.15rem 0.5rem', borderRadius: '99px', color: '#5f6bff', fontWeight: 700 }}>
+                {upiPct}%
+              </span>
+            </div>
+            <div style={{ fontSize: '1.25rem', fontWeight: 700, color: 'var(--text-primary, #fff)' }}>
+              {formatCurrency(totals.upi)}
+            </div>
+          </div>
+
+          <div style={{ background: 'rgba(158, 158, 184, 0.08)', border: '1px solid rgba(158, 158, 184, 0.25)', borderRadius: '10px', padding: '1rem' }}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '0.35rem' }}>
+              <span style={{ fontWeight: 600, color: '#9e9eb8' }}>Card</span>
+              <span style={{ fontSize: '0.8rem', background: 'rgba(158, 158, 184, 0.2)', padding: '0.15rem 0.5rem', borderRadius: '99px', color: '#9e9eb8', fontWeight: 700 }}>
+                {cardPct}%
+              </span>
+            </div>
+            <div style={{ fontSize: '1.25rem', fontWeight: 700, color: 'var(--text-primary, #fff)' }}>
+              {formatCurrency(totals.card)}
+            </div>
+          </div>
+
+          {totals.other_online > 0 && (
+            <div style={{ background: 'rgba(0, 188, 212, 0.08)', border: '1px solid rgba(0, 188, 212, 0.25)', borderRadius: '10px', padding: '1rem' }}>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '0.35rem' }}>
+                <span style={{ fontWeight: 600, color: '#00bcd4' }}>Other Online</span>
+                <span style={{ fontSize: '0.8rem', background: 'rgba(0, 188, 212, 0.2)', padding: '0.15rem 0.5rem', borderRadius: '99px', color: '#00bcd4', fontWeight: 700 }}>
+                  {otherPct}%
+                </span>
+              </div>
+              <div style={{ fontSize: '1.25rem', fontWeight: 700, color: 'var(--text-primary, #fff)' }}>
+                {formatCurrency(totals.other_online)}
+              </div>
+            </div>
+          )}
         </div>
       </div>
 

@@ -47,6 +47,12 @@ export interface SalesItem {
   category: string
 }
 
+export interface DailyParsedSummary {
+  date: string
+  summary: SalesSummary
+  categories: Array<{ category_name: string; amount: number; quantity: number }>
+}
+
 export interface ParsedPOSReport {
   kind: ReportKind
   /** Branch name from the file name, e.g. "Borivali Dattapada" */
@@ -56,6 +62,8 @@ export interface ParsedPOSReport {
   /** All dates found in the file (summary reports) */
   dates: string[]
   summary: SalesSummary
+  /** Per-day breakdowns when a multi-day (or single-day) Sales Summary has daily columns */
+  dailySummaries?: DailyParsedSummary[]
   items: SalesItem[]
   categories: Array<{ category_name: string; amount: number; quantity: number }>
   /** Problems the user should see */
@@ -129,6 +137,107 @@ function paymentColumn(name: string): keyof SalesSummary {
   // "Pinelabs Pay Offline" is UPI (owner confirmed); also catch common UPI names
   if (['pinelabs', 'upi', 'paytm', 'phonepe', 'gpay', 'google pay'].some(k => n.includes(k))) return 'upi_amount'
   return 'other_online_amount'
+}
+
+function parseSummaryColumn(
+  rowsAfterDesc: string[][],
+  colIdx: number,
+  hasPayments: boolean
+): { summary: SalesSummary; categories: Array<{ category_name: string; amount: number; quantity: number }> } {
+  const summary = emptySummary()
+  let section = 'top'
+  let channel = ''
+  const categoryMap = new Map<string, { amount: number; quantity: number }>()
+
+  for (const r of rowsAfterDesc) {
+    const raw = String(r[0] ?? '')
+    const label = raw.trim()
+    // A blank row ends the current section
+    if (!label) { section = 'other'; continue }
+    const indent = raw.length - raw.trimStart().length
+    const total = num(r[colIdx])
+
+    if (indent === 0) {
+      if (label === 'Payment Summary') { section = 'payment'; continue }
+      if (label === 'Discount Summary') { section = 'discount'; continue }
+      if (label === 'Channel Summary') { section = 'channel'; channel = ''; continue }
+      if (label === 'Category Summary (Sale Item Quantity)') { section = 'catqty'; continue }
+      if (label === 'Category Summary') { section = 'cat'; continue }
+      if (label === 'Transactions Summary') { section = 'txn'; continue }
+
+      // Top-of-report totals appear before any section
+      if (section === 'top') {
+        if (label.startsWith('Gross Sales')) summary.gross_sales = total
+        else if (label === 'Net Sales') summary.net_sales = total
+        else if (label === 'Discounts') summary.total_discount = Math.abs(total)
+        else if (label === 'Taxes') summary.total_tax = total
+        else if (label.startsWith('Service charges')) summary.service_charges = total
+        else if (label === 'Cost of Goods Sold') section = 'other'
+      } else {
+        section = 'other'
+      }
+      continue
+    }
+
+    switch (section) {
+      case 'payment':
+        if (indent === 1) {
+          const col = paymentColumn(label)
+          ;(summary[col] as number) = (summary[col] as number) + total
+        }
+        break
+      case 'discount':
+        if (indent === 1) {
+          const amt = Math.abs(total)
+          const lower = label.toLowerCase()
+          if (lower.includes('zomato')) summary.discount_breakdown.zomato += amt
+          else if (lower.includes('swiggy')) summary.discount_breakdown.swiggy += amt
+          else if (lower.includes('voucher') || /^f[a-z]{2}[a-z0-9]{6,}$/i.test(label)) summary.discount_breakdown.voucher += amt
+          else summary.discount_breakdown.other += amt
+        }
+        break
+      case 'txn':
+        if (indent === 1 && label === 'No. of Transactions') summary.total_orders = Math.round(total)
+        break
+      case 'channel':
+        if (indent === 1) channel = label.toLowerCase()
+        else if (label === 'Net Sales') {
+          if (channel.startsWith('dine in') || channel.startsWith('walk in')) summary.dine_in_amount += total
+          else if (channel.startsWith('take away')) summary.takeaway_amount += total
+          else if (!hasPayments) {
+            // Hourly report has no Payment Summary: use channels for delivery apps
+            if (channel.includes('swiggy')) summary.swiggy_amount += total
+            else if (channel.includes('zomato')) summary.zomato_amount += total
+            else summary.other_online_amount += total
+          }
+        }
+        break
+      case 'cat':
+        if (indent === 1) categoryMap.set(label, { amount: total, quantity: 0 })
+        break
+      case 'catqty':
+        if (indent === 1 && categoryMap.has(label)) categoryMap.get(label)!.quantity = Math.round(total)
+        break
+    }
+  }
+
+  for (const k of Object.keys(summary) as (keyof SalesSummary)[]) {
+    if (k === 'discount_breakdown') {
+      const db = summary.discount_breakdown
+      db.voucher = round2(db.voucher)
+      db.zomato = round2(db.zomato)
+      db.swiggy = round2(db.swiggy)
+      db.other = round2(db.other)
+    } else {
+      (summary[k] as number) = round2(summary[k] as number)
+    }
+  }
+
+  const categories = Array.from(categoryMap.entries())
+    .filter(([, v]) => v.amount !== 0 || v.quantity !== 0)
+    .map(([category_name, v]) => ({ category_name, ...v }))
+
+  return { summary, categories }
 }
 
 export function parseRistaPOSFile(fileContent: string | ArrayBuffer, fileName = ''): ParsedPOSReport {
@@ -211,102 +320,85 @@ export function parseRistaPOSFile(fileContent: string | ArrayBuffer, fileName = 
   }
 
   const hasPayments = rows.some(r => String(r[0]).trim() === 'Payment Summary')
-  let section = 'top'
-  let channel = ''
-  const categoryMap = new Map<string, { amount: number; quantity: number }>()
+  const rowsAfterDesc = rows.slice(descIndex + 1)
+  const descRow = rows[descIndex] || []
+  const dateCols: Array<{ colIdx: number; date: string }> = []
+  for (let colIdx = 1; colIdx < descRow.length; colIdx += 1) {
+    const d = parseRistaDate(String(descRow[colIdx] ?? ''))
+    if (d) dateCols.push({ colIdx, date: d })
+  }
 
-  for (const r of rows.slice(descIndex + 1)) {
-    const raw = String(r[0] ?? '')
-    const label = raw.trim()
-    // A blank row ends the current section
-    if (!label) { section = 'other'; continue }
-    const indent = raw.length - raw.trimStart().length
-    const total = num(r[1])
+  if (dateCols.length === 1) {
+    const single = parseSummaryColumn(rowsAfterDesc, dateCols[0].colIdx, hasPayments)
+    result.dates = [dateCols[0].date]
+    result.date = dateCols[0].date
+    result.summary = single.summary
+    result.categories = single.categories
+    result.dailySummaries = [{ date: dateCols[0].date, ...single }]
+  } else if (dateCols.length > 1) {
+    const daily = dateCols.map(dc => ({
+      date: dc.date,
+      ...parseSummaryColumn(rowsAfterDesc, dc.colIdx, hasPayments),
+    }))
+    result.dailySummaries = daily
+    result.dates = daily.map(d => d.date)
+    result.date = null
 
-    if (indent === 0) {
-      if (label === 'Payment Summary') { section = 'payment'; continue }
-      if (label === 'Discount Summary') { section = 'discount'; continue }
-      if (label === 'Channel Summary') { section = 'channel'; channel = ''; continue }
-      if (label === 'Category Summary (Sale Item Quantity)') { section = 'catqty'; continue }
-      if (label === 'Category Summary') { section = 'cat'; continue }
-      if (label === 'Transactions Summary') { section = 'txn'; continue }
-
-      // Top-of-report totals appear before any section
-      if (section === 'top') {
-        if (label.startsWith('Gross Sales')) result.summary.gross_sales = total
-        else if (label === 'Net Sales') result.summary.net_sales = total
-        else if (label === 'Discounts') result.summary.total_discount = Math.abs(total)
-        else if (label === 'Taxes') result.summary.total_tax = total
-        else if (label.startsWith('Service charges')) result.summary.service_charges = total
-        else if (label === 'Cost of Goods Sold') section = 'other'
-      } else {
-        section = 'other'
+    const agg = emptySummary()
+    const aggCats = new Map<string, { amount: number; quantity: number }>()
+    for (const day of daily) {
+      agg.gross_sales += day.summary.gross_sales
+      agg.net_sales += day.summary.net_sales
+      agg.total_discount += day.summary.total_discount
+      agg.total_tax += day.summary.total_tax
+      agg.service_charges += day.summary.service_charges
+      agg.total_orders += day.summary.total_orders
+      agg.cash_amount += day.summary.cash_amount
+      agg.upi_amount += day.summary.upi_amount
+      agg.card_amount += day.summary.card_amount
+      agg.swiggy_amount += day.summary.swiggy_amount
+      agg.zomato_amount += day.summary.zomato_amount
+      agg.other_online_amount += day.summary.other_online_amount
+      agg.dine_in_amount += day.summary.dine_in_amount
+      agg.takeaway_amount += day.summary.takeaway_amount
+      agg.discount_breakdown.voucher += day.summary.discount_breakdown.voucher
+      agg.discount_breakdown.zomato += day.summary.discount_breakdown.zomato
+      agg.discount_breakdown.swiggy += day.summary.discount_breakdown.swiggy
+      agg.discount_breakdown.other += day.summary.discount_breakdown.other
+      for (const c of day.categories) {
+        const cur = aggCats.get(c.category_name) || { amount: 0, quantity: 0 }
+        cur.amount += c.amount
+        cur.quantity += c.quantity
+        aggCats.set(c.category_name, cur)
       }
-      continue
     }
-
-    switch (section) {
-      case 'payment':
-        if (indent === 1) {
-          const col = paymentColumn(label)
-          ;(result.summary[col] as number) = (result.summary[col] as number) + total
-        }
-        break
-      case 'discount':
-        if (indent === 1) {
-          const amt = Math.abs(total)
-          const lower = label.toLowerCase()
-          if (lower.includes('zomato')) result.summary.discount_breakdown.zomato += amt
-          else if (lower.includes('swiggy')) result.summary.discount_breakdown.swiggy += amt
-          else if (lower.includes('voucher') || /^f[a-z]{2}[a-z0-9]{6,}$/i.test(label)) result.summary.discount_breakdown.voucher += amt
-          else result.summary.discount_breakdown.other += amt
-        }
-        break
-      case 'txn':
-        if (indent === 1 && label === 'No. of Transactions') result.summary.total_orders = Math.round(total)
-        break
-      case 'channel':
-        if (indent === 1) channel = label.toLowerCase()
-        else if (label === 'Net Sales') {
-          if (channel.startsWith('dine in') || channel.startsWith('walk in')) result.summary.dine_in_amount += total
-          else if (channel.startsWith('take away')) result.summary.takeaway_amount += total
-          else if (!hasPayments) {
-            // Hourly report has no Payment Summary: use channels for delivery apps
-            if (channel.includes('swiggy')) result.summary.swiggy_amount += total
-            else if (channel.includes('zomato')) result.summary.zomato_amount += total
-            else result.summary.other_online_amount += total
-          }
-        }
-        break
-      case 'cat':
-        if (indent === 1) categoryMap.set(label, { amount: total, quantity: 0 })
-        break
-      case 'catqty':
-        if (indent === 1 && categoryMap.has(label)) categoryMap.get(label)!.quantity = Math.round(total)
-        break
+    for (const k of Object.keys(agg) as (keyof SalesSummary)[]) {
+      if (k === 'discount_breakdown') {
+        agg.discount_breakdown.voucher = round2(agg.discount_breakdown.voucher)
+        agg.discount_breakdown.zomato = round2(agg.discount_breakdown.zomato)
+        agg.discount_breakdown.swiggy = round2(agg.discount_breakdown.swiggy)
+        agg.discount_breakdown.other = round2(agg.discount_breakdown.other)
+      } else {
+        (agg[k] as number) = round2(agg[k] as number)
+      }
+    }
+    result.summary = agg
+    result.categories = Array.from(aggCats.entries())
+      .filter(([, v]) => v.amount !== 0 || v.quantity !== 0)
+      .map(([category_name, v]) => ({ category_name, amount: round2(v.amount), quantity: Math.round(v.quantity) }))
+  } else {
+    const colIdx = 1
+    const single = parseSummaryColumn(rowsAfterDesc, colIdx, hasPayments)
+    result.summary = single.summary
+    result.categories = single.categories
+    if (result.dates.length === 1) {
+      result.date = result.dates[0]
+      result.dailySummaries = [{ date: result.dates[0], ...single }]
+    } else if (result.dates.length > 1) {
+      result.warnings.push(`This report has ${result.dates.length} dates in Timeline (${result.dates[0]} to ${result.dates[result.dates.length - 1]}) but no per-day breakdown columns. Please export Sales Summary with daily columns.`)
     }
   }
 
-  for (const k of Object.keys(result.summary) as (keyof SalesSummary)[]) {
-    if (k === 'discount_breakdown') {
-      const db = result.summary.discount_breakdown
-      db.voucher = round2(db.voucher)
-      db.zomato = round2(db.zomato)
-      db.swiggy = round2(db.swiggy)
-      db.other = round2(db.other)
-    } else {
-      (result.summary[k] as number) = round2(result.summary[k] as number)
-    }
-  }
-
-  result.categories = Array.from(categoryMap.entries())
-    .filter(([, v]) => v.amount !== 0 || v.quantity !== 0)
-    .map(([category_name, v]) => ({ category_name, ...v }))
-
-  if (result.dates.length === 1) result.date = result.dates[0]
-  else if (result.dates.length > 1) {
-    result.warnings.push(`This report covers ${result.dates.length} days (${result.dates[0]} to ${result.dates[result.dates.length - 1]}). Please download a single-day Sales Summary.`)
-  }
   if (!hasPayments) {
     result.warnings.push('This report has no cash / UPI / card split. Please download "Sales Summary", not "Sales Summary by Hour".')
   }

@@ -8,6 +8,39 @@ export type MyProfile = { id: string; role: 'store' | 'admin' | 'super_admin'; f
 
 const KEY = 'selectedStore'
 
+export function canViewStore(profile: Pick<MyProfile, 'role' | 'store_access'> | null | undefined, storeId?: string | null): boolean {
+  if (!profile) return false
+  if (profile.role === 'super_admin') return true
+  const access = profile.store_access || []
+  if (profile.role === 'admin') {
+    if (access.length === 0) return true
+    return storeId ? access.includes(storeId) : true
+  }
+  return Boolean(storeId && access.includes(storeId))
+}
+
+export function canEditStore(profile: Pick<MyProfile, 'role' | 'store_access' | 'can_edit'> | null | undefined, storeId?: string | null): boolean {
+  if (!profile) return false
+  if (profile.role === 'super_admin') return true
+  if (profile.role === 'admin' && Boolean(profile.can_edit)) {
+    const access = profile.store_access || []
+    if (access.length === 0) return true
+    return storeId ? access.includes(storeId) : true
+  }
+  return false
+}
+
+export function filterStoresForProfile<T extends { id: string }>(
+  stores: T[],
+  profile: Pick<MyProfile, 'role' | 'store_access'> | null | undefined
+): T[] {
+  if (!profile) return stores
+  const access = profile.store_access || []
+  if (profile.role === 'store') return stores.filter(s => access.includes(s.id))
+  if (profile.role === 'admin' && access.length > 0) return stores.filter(s => access.includes(s.id))
+  return stores
+}
+
 /**
  * Single source of truth for "which store am I working on".
  * - Only returns stores the user can actually access (RLS enforces this too).
@@ -32,8 +65,7 @@ export function useActiveStore() {
     if (withBranch.error) storeRows = (await supabase.from('stores').select('id, name, code, brand_id').eq('is_active', true).order('name')).data
 
     const p = prof as MyProfile | null
-    let list = (storeRows || []) as ActiveStore[]
-    if (p?.role === 'store') list = list.filter(s => (p.store_access || []).includes(s.id))
+    const list = filterStoresForProfile((storeRows || []) as ActiveStore[], p)
 
     const saved = typeof window !== 'undefined' ? localStorage.getItem(KEY) : null
     const chosen = list.find(s => s.id === saved) || list[0] || null

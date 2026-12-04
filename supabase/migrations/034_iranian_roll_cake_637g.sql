@@ -6,7 +6,7 @@
 
 UPDATE items
 SET full_box_grams = 637,
-    rista_names    = ARRAY['Iranian Pista Kulfi Roll Cake Slice', 'Iranian Pista Kulfi Roll Cake 637 gm', 'Iranian Pista Kulfi Roll Cake 900 gm']
+    rista_names    = 'Iranian Pista Kulfi Roll Cake Slice, Iranian Pista Kulfi Roll Cake 637 gm, Iranian Pista Kulfi Roll Cake 900 gm'
 WHERE code = 'RC-003';
 
 INSERT INTO br_serving_sizes (brand_id, name, grams_ice_cream, grams_gelato, match_words, sort_order) VALUES

@@ -15,6 +15,7 @@ const TITLES: Record<string, string> = {
   '/store/upload': 'Upload Rista Files',
   '/store/eod-report': 'Day Summary',
   '/super-admin': 'All Stores',
+  '/super-admin/live-audit': 'Live Store Audit',
   '/super-admin/stock-report': 'Stock Report',
   '/super-admin/items': 'Items',
   '/super-admin/flavours': 'Ice Cream Flavours',
@@ -29,10 +30,10 @@ const NO_STORE_PICKER = ['/super-admin', '/super-admin/items', '/super-admin/use
 
 export function Header() {
   const pathname = usePathname();
-  const { profile, stores, store, selectStore } = useActiveStore();
+  const { stores, store, selectStore } = useActiveStore();
 
   const showPicker = !NO_STORE_PICKER.includes(pathname);
-  const singleStore = profile?.role === 'store' || stores.length <= 1;
+  const singleStore = stores.length <= 1;
 
   return (
     <header className={styles.header}>

@@ -1,11 +1,12 @@
 'use client';
 
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import Link from 'next/link';
 import { StockTabs } from '@/components/store/StockTabs';
 import { useActiveStore } from '@/lib/hooks/useActiveStore';
-import { isBRStore } from '@/lib/br';
+import { grams, isBRStore } from '@/lib/br';
 import { istDate } from '@/lib/dates';
+import { displayUnit, fromDisplay, toDisplay } from '@/lib/stock/units';
 import styles from '../store.module.css';
 import { WASTAGE_REASONS } from '@/lib/types';
 
@@ -18,6 +19,7 @@ type Item = {
   id: string;
   name: string;
   uom: string;
+  rista_unit: string | null;
 };
 
 type WastageEntry = {
@@ -28,7 +30,7 @@ type WastageEntry = {
   reason_notes: string;
   staff_member_id: string;
   created_at: string;
-  items?: { name: string, uom: string };
+  items?: { name: string; uom: string; rista_unit: string | null };
   staff_members?: { name: string };
 };
 
@@ -52,16 +54,39 @@ export default function WastageLogPage() {
 
   const [toast, setToast] = useState<{message: string, type: 'success' | 'error'} | null>(null);
 
-  const todayDate = istDate();
+  const [todayDate, setTodayDate] = useState(() => istDate());
+  const prevStoreIdRef = useRef<string | null>(null);
+
+  const fetchEntries = useCallback(async (sId: string, activeDate: string) => {
+    const { data } = await supabase
+      .from('daily_wastage_log')
+      .select(`
+        id, item_id, quantity_wasted, reason, reason_notes, created_at,
+        items(name, uom, rista_unit),
+        staff_members(name)
+      `)
+      .eq('store_id', sId)
+      .eq('entry_date', activeDate)
+      .order('created_at', { ascending: false });
+
+    if (data) setEntries(data as unknown as WastageEntry[]);
+  }, [supabase]);
 
   const init = useCallback(async () => {
     if (!store) return;
     setLoading(true);
+    let activeDate = todayDate;
+    if (prevStoreIdRef.current !== store.id) {
+      prevStoreIdRef.current = store.id;
+      activeDate = istDate();
+      setTodayDate(activeDate);
+      setForm({ item_id: '', quantity_wasted: '', reason: '', reason_notes: '', staff_member_id: '' });
+    }
     const [{ data: staffData }, { data: itemsData }] = await Promise.all([
       supabase.from('staff_members').select('id, name').eq('store_id', store.id).eq('is_active', true).order('name'),
       // Only this store's brand
       supabase.from('items')
-        .select('id, name, uom, item_categories!inner(brand_id, is_flavour)')
+        .select('id, name, uom, rista_unit, item_categories!inner(brand_id, is_flavour)')
         .eq('is_active', true)
         .eq('item_categories.brand_id', store.brand_id)
         .order('name'),
@@ -71,28 +96,12 @@ export default function WastageLogPage() {
     const br = isBRStore(store);
     setItems((itemsData || [])
       .filter(i => !br || (i as unknown as { item_categories: { is_flavour: boolean } }).item_categories?.is_flavour)
-      .map(i => ({ id: i.id, name: i.name, uom: i.uom })));
-    await fetchEntries(store.id);
+      .map(i => ({ id: i.id, name: i.name, uom: i.uom, rista_unit: i.rista_unit })));
+    await fetchEntries(store.id, activeDate);
     setLoading(false);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [supabase, store]);
+  }, [supabase, store, todayDate, fetchEntries]);
 
   useEffect(() => { init(); }, [init]);
-
-  const fetchEntries = async (sId: string) => {
-    const { data } = await supabase
-      .from('daily_wastage_log')
-      .select(`
-        id, item_id, quantity_wasted, reason, reason_notes, created_at,
-        items(name, uom),
-        staff_members(name)
-      `)
-      .eq('store_id', sId)
-      .eq('entry_date', todayDate)
-      .order('created_at', { ascending: false });
-      
-    if (data) setEntries(data as any);
-  };
 
   const showToast = (message: string, type: 'success' | 'error') => {
     setToast({ message, type });
@@ -115,11 +124,22 @@ export default function WastageLogPage() {
       if (!user) throw new Error('Session expired. Please log in again.');
       const profileId = user.id;
 
+      const selected = items.find(i => i.id === form.item_id);
+      const rawNum = Number(form.quantity_wasted);
+      let quantityInBaseUnits = rawNum;
+      if (isBRStore(store)) {
+        quantityInBaseUnits = form.quantity_wasted.includes('.') && rawNum > 0 && rawNum <= 3
+          ? Math.round(rawNum * 1000)
+          : Math.round(rawNum);
+      } else if (selected) {
+        quantityInBaseUnits = fromDisplay(rawNum, selected.rista_unit, selected.uom);
+      }
+
       const payload = {
         store_id: storeId,
         entry_date: todayDate,
         item_id: form.item_id,
-        quantity_wasted: Number(form.quantity_wasted),
+        quantity_wasted: quantityInBaseUnits,
         reason: form.reason,
         reason_notes: form.reason === 'other' ? form.reason_notes.trim() : null,
         staff_member_id: form.staff_member_id,
@@ -131,7 +151,7 @@ export default function WastageLogPage() {
       if (error) throw error;
       showToast('Wastage entry added', 'success');
       setForm({ ...form, item_id: '', quantity_wasted: '', reason: '', reason_notes: '' });
-      fetchEntries(storeId!);
+      fetchEntries(storeId!, todayDate);
 
     } catch (err) {
       console.error(err);
@@ -147,7 +167,7 @@ export default function WastageLogPage() {
     try {
       const { error } = await supabase.from('daily_wastage_log').delete().eq('id', id);
       if (error) throw error;
-      fetchEntries(storeId!);
+      fetchEntries(storeId!, todayDate);
       showToast('Entry deleted', 'success');
     } catch {
       showToast('Failed to delete', 'error');
@@ -158,6 +178,12 @@ export default function WastageLogPage() {
   if (!storeId) return <div className={styles.container}>No store is assigned to this login. Please contact your manager.</div>;
 
   const selectedItem = items.find(i => i.id === form.item_id);
+  const brStore = isBRStore(store);
+  const inputUnitLabel = !selectedItem
+    ? ''
+    : brStore
+      ? 'grams, or kg e.g. 0.45'
+      : displayUnit(selectedItem.rista_unit, selectedItem.uom);
 
   return (
     <div className={styles.container}>
@@ -193,7 +219,7 @@ export default function WastageLogPage() {
             </select>
           </div>
           <div>
-            <label className={styles.statusText}>Quantity {selectedItem ? `(${selectedItem.uom})` : ''} *</label>
+            <label className={styles.statusText}>Quantity {inputUnitLabel ? `(${inputUnitLabel})` : ''} *</label>
             <input 
               type="number"
               className={styles.input}
@@ -257,7 +283,11 @@ export default function WastageLogPage() {
                 <tr key={entry.id}>
                   <td>{new Date(entry.created_at).toLocaleTimeString('en-IN', { timeZone: 'Asia/Kolkata', hour: '2-digit', minute: '2-digit' })}</td>
                   <td>{entry.items?.name}</td>
-                  <td>{entry.quantity_wasted} {entry.items?.uom}</td>
+                  <td>
+                    {brStore
+                      ? grams(entry.quantity_wasted)
+                      : `${toDisplay(Number(entry.quantity_wasted), entry.items?.rista_unit || null, entry.items?.uom || 'grams')} ${displayUnit(entry.items?.rista_unit || null, entry.items?.uom || 'grams')}`}
+                  </td>
                   <td>
                     {WASTAGE_REASONS.find(r => r.value === entry.reason)?.label || entry.reason}
                     {entry.reason_notes && <span style={{display: 'block', fontSize: '0.8em', color: 'var(--text-secondary)'}}>{entry.reason_notes}</span>}

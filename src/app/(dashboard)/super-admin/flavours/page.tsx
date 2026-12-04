@@ -69,7 +69,7 @@ export default function FlavoursPage({ initialTab }: { initialTab?: Tab }) {
     const tierList = (tierRows || []) as Tier[];
     const { data: flavourRows } = tierList.length
       ? await supabase.from('items')
-          .select('id, code, name, sub_category, is_new, is_active, category_id, full_box_grams, tasting_allowance_grams, tare_grams, rista_names')
+          .select('id, code, name, sub_category, is_new, is_active, category_id, full_box_grams, tasting_allowance_grams, allowance_percent, tare_grams, rista_names')
           .in('category_id', tierList.map(t => t.id))
           .order('name')
       : { data: [] };
@@ -77,7 +77,10 @@ export default function FlavoursPage({ initialTab }: { initialTab?: Tab }) {
     setCanEdit(prof?.role === 'super_admin' || (prof?.role === 'admin' && Boolean(prof?.can_edit)));
     setIsSuperAdmin(prof?.role === 'super_admin');
     setTiers(tierList.map(t => ({ ...t, bulk_price: Number(t.bulk_price || 0) })));
-    setFlavours((flavourRows || []) as Flavour[]);
+    setFlavours(((flavourRows || []) as Array<Flavour & { rista_names?: string | string[] | null }>).map(f => ({
+      ...f,
+      rista_names: Array.isArray(f.rista_names) ? f.rista_names.join(', ') : (f.rista_names || ''),
+    })));
     setForm(f => ({ ...f, category_id: f.category_id || tierList[0]?.id || '' }));
     setLoading(false);
   }, [supabase]);
@@ -85,12 +88,15 @@ export default function FlavoursPage({ initialTab }: { initialTab?: Tab }) {
   useEffect(() => { load(); }, [load]);
 
   const nextCode = useMemo(() => {
+    const selectedCat = tiers.find(c => c.id === form.category_id);
+    const prefix = selectedCat?.name.toLowerCase().includes('roll cake') ? 'RC' : 'FLV';
     const max = flavours.reduce((m, f) => {
+      if (!(f.code || '').startsWith(`${prefix}-`)) return m;
       const n = parseInt((f.code || '').replace(/\D/g, ''), 10);
       return isNaN(n) ? m : Math.max(m, n);
     }, 0);
-    return `FLV-${String(max + 1).padStart(3, '0')}`;
-  }, [flavours]);
+    return `${prefix}-${String(max + 1).padStart(3, '0')}`;
+  }, [flavours, tiers, form.category_id]);
 
   const addFlavour = async () => {
     const name = form.name.trim();
@@ -159,8 +165,9 @@ export default function FlavoursPage({ initialTab }: { initialTab?: Tab }) {
   };
 
   const getFlavourAllowancePct = (f: { allowance_percent?: number | null; tasting_allowance_grams?: number | null }): number => {
-    const p = Number(f.allowance_percent ?? f.tasting_allowance_grams ?? 0);
-    return p > 0 ? p : 5;
+    if (f.allowance_percent !== null && f.allowance_percent !== undefined) return Number(f.allowance_percent);
+    const legacy = Number(f.tasting_allowance_grams ?? 0);
+    return legacy > 0 ? legacy : 5;
   };
 
   const saveAllowance = async (f: Flavour) => {
@@ -204,7 +211,7 @@ export default function FlavoursPage({ initialTab }: { initialTab?: Tab }) {
           <h1 className={styles.title}>Ice Cream Setup</h1>
           <p className={styles.subtitle}>
             {activeCount} flavours weighed at opening and closing. Stock is in grams: packed boxes × {FULL_BOX_GRAMS} g + open box on the scale − {EMPTY_BOX_GRAMS} g.
-            Tasting allowance = grams a day a flavour may be short (customer tastings) before it shows as <strong>Over</strong>.
+            Tasting allowance = % of POS sales (min 20 g/day for ice cream; 10 g when sold for Roll Cake) a flavour may be short before it shows as <strong>Over</strong>.
           </p>
         </div>
       </div>

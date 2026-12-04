@@ -17,8 +17,9 @@ export interface Store {
   id: string
   brand_id: string
   name: string
-  location: string
+  location: string | null
   code: string
+  rista_branch_name?: string | null
   is_active: boolean
   created_at: string
   brand?: Brand
@@ -30,6 +31,7 @@ export interface Profile {
   full_name: string
   email: string
   store_access: string[]
+  can_edit?: boolean
   is_active: boolean
   created_at: string
   updated_at: string
@@ -39,6 +41,9 @@ export interface StaffMember {
   id: string
   store_id: string
   name: string
+  email?: string | null
+  phone?: string | null
+  profile_id?: string | null
   is_active: boolean
   created_at: string
 }
@@ -48,16 +53,31 @@ export interface ItemCategory {
   brand_id: string | null
   name: string
   sort_order: number
+  is_flavour?: boolean
+  bulk_price?: number
   created_at: string
 }
 
 export interface Item {
   id: string
   category_id: string
+  code?: string | null
   name: string
+  sub_category?: string | null
+  is_new?: boolean
   uom: UOM
   purchase_unit_name: string | null
   purchase_unit_qty: number | null
+  rista_sku?: string | null
+  rista_unit?: string | null
+  rate?: number | null
+  count_frequency?: 'daily' | 'fortnightly' | 'monthly' | 'none'
+  stock_group?: string | null
+  tare_grams?: number
+  full_box_grams?: number | null
+  tasting_allowance_grams?: number
+  allowance_percent?: number
+  rista_names?: string
   is_daily_tracked: boolean
   is_active: boolean
   created_at: string
@@ -143,6 +163,7 @@ export interface DailySalesSummary {
   net_sales: number
   total_discount: number
   total_tax: number
+  service_charges?: number
   total_orders: number
   cash_amount: number
   upi_amount: number
@@ -150,6 +171,11 @@ export interface DailySalesSummary {
   swiggy_amount: number
   zomato_amount: number
   other_online_amount: number
+  dine_in_amount?: number
+  takeaway_amount?: number
+  has_summary?: boolean
+  has_items?: boolean
+  discount_breakdown?: { voucher: number; zomato: number; swiggy: number; other: number } | null
   staff_member_id: string | null
   submitted_by_profile_id: string
   raw_file_url: string | null
@@ -159,7 +185,10 @@ export interface DailySalesSummary {
 export interface DailySalesItem {
   id: string
   sales_summary_id: string
+  sku?: string | null
+  item_type?: string | null
   item_name: string
+  variant?: string | null
   quantity_sold: number
   unit_price: number
   total_price: number
@@ -173,6 +202,8 @@ export interface PurchaseOrder {
   item_id: string
   entry_date: string
   quantity: number
+  boxes?: number | null
+  movement?: 'received' | 'transfer_in' | 'transfer_out'
   supplier_name: string | null
   po_reference: string | null
   staff_member_id: string | null

@@ -139,7 +139,7 @@ export default function TonightPage() {
         todaySummary: Boolean(todaySales && todaySales.has_summary !== false),
         todayItems: Boolean(todaySales?.has_items),
         todaySalesTime: todaySales?.created_at ? formatTime(todaySales.created_at) : null,
-        todaySalesNet: todaySales ? Number(todaySales.net_sales) : null,
+        todaySalesNet: todaySales && todaySales.has_summary !== false ? Number(todaySales.net_sales) : null,
       };
     }
 
