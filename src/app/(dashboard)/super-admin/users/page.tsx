@@ -856,7 +856,7 @@ export default function UserAndStaffManagementPage() {
                         </td>
                         <td>
                           {isEditing ? (
-                            <div style={{ display: 'flex', gap: '0.5rem' }}>
+                            <div style={{ display: 'flex', gap: '0.4rem', flexWrap: 'wrap' }}>
                               <button className={styles.btn} onClick={() => handleSaveUserEdit(user.id)}>
                                 Save
                               </button>
@@ -865,30 +865,28 @@ export default function UserAndStaffManagementPage() {
                               </button>
                             </div>
                           ) : (
-                            <button
-                              className={styles.btnSecondary}
-                              onClick={() => {
-                                setEditingUserId(user.id);
-                                setEditUserForm({
-                                  full_name: user.full_name || '',
-                                  role: user.role || 'store',
-                                  store_access: user.store_access || [],
-                                  can_edit: Boolean(user.can_edit),
-                                });
-                              }}
-                            >
-                              Edit
-                            </button>
-                          )}
-                          {!isEditing && (
-                            <>
-                            <button className={styles.btnSecondary} style={{ marginLeft: '0.5rem' }} onClick={() => handleSetPassword(user)}>
-                              🔑 Set password
-                            </button>
-                            <button className={styles.btnSecondary} style={{ marginLeft: '0.5rem' }} onClick={() => handleToggleUserActive(user)}>
-                              {user.is_active ? 'Turn off login' : 'Turn on login'}
-                            </button>
-                            </>
+                            <div style={{ display: 'flex', gap: '0.4rem', flexWrap: 'wrap', alignItems: 'center' }}>
+                              <button
+                                className={styles.btnSecondary}
+                                onClick={() => {
+                                  setEditingUserId(user.id);
+                                  setEditUserForm({
+                                    full_name: user.full_name || '',
+                                    role: user.role || 'store',
+                                    store_access: user.store_access || [],
+                                    can_edit: Boolean(user.can_edit),
+                                  });
+                                }}
+                              >
+                                Edit
+                              </button>
+                              <button className={styles.btnSecondary} onClick={() => handleSetPassword(user)}>
+                                🔑 Set password
+                              </button>
+                              <button className={styles.btnSecondary} onClick={() => handleToggleUserActive(user)}>
+                                {user.is_active ? 'Turn off login' : 'Turn on login'}
+                              </button>
+                            </div>
                           )}
                         </td>
                       </tr>

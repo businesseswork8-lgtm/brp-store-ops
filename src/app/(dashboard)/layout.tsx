@@ -22,11 +22,16 @@ export default function DashboardLayout({
         className="dashboard-main-content"
       >
         <Header />
-        <main style={{ padding: '24px', flex: 1, overflowY: 'auto' }} className="dashboard-main-body">
+        <main style={{ padding: '16px 20px', flex: 1, overflowY: 'auto', minWidth: 0 }} className="dashboard-main-body">
           {children}
         </main>
       </div>
       <style dangerouslySetInnerHTML={{__html: `
+        @media (max-width: 1280px) {
+          .dashboard-main-body {
+            padding: 12px 14px !important;
+          }
+        }
         @media (max-width: 768px) {
           .dashboard-main-content {
             margin-left: 0 !important;
