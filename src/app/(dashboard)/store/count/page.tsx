@@ -10,7 +10,9 @@ import { displayUnit, fromDisplay, toDisplay } from '@/lib/stock/units';
 import { BoxEntry, boxEntryEmpty, boxNet, EMPTY_BOX_GRAMS } from '@/lib/icecream';
 import { StockTabs } from '@/components/store/StockTabs';
 import { BRCount } from '@/components/store/BRCount';
+import { PancakesCount } from '@/components/store/PancakesCount';
 import { isBRStore } from '@/lib/br';
+import { isPancakesStore } from '@/lib/pancakes';
 
 type Item = {
   id: string; name: string; uom: string; rista_unit: string | null;
@@ -23,11 +25,13 @@ type StaffMember = { id: string; name: string };
 
 const ORDER: Frequency[] = ['daily', 'fortnightly', 'monthly', 'none'];
 
-/** Baskin Robbins stores weigh ice cream flavours; every other store uses the scheduled count. */
+/** Baskin Robbins weighs ice cream flavours; 99 Pancakes tracks net-weight daily items + prep; others use general count. */
 export default function StockCountPage() {
   const { store, loading } = useActiveStore();
   if (loading) return <div className={styles.spinner}></div>;
-  return isBRStore(store) ? <BRCount /> : <GeneralCount />;
+  if (isBRStore(store)) return <BRCount />;
+  if (isPancakesStore(store)) return <PancakesCount />;
+  return <GeneralCount />;
 }
 
 function GeneralCount() {

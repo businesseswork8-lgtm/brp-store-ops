@@ -14,7 +14,9 @@ type Material = { sku: string; name: string; type: string | null; category: stri
   unit: string | null; rate: number | null; is_critical: boolean; stock_group: string | null };
 import styles from '../super-admin.module.css';
 import { FlavoursContent } from '../flavours/page';
+import { PancakePrepSettings } from './PancakePrepSettings';
 import { BR_BRAND_ID } from '@/lib/br';
+import { PANCAKES_BRAND_ID } from '@/lib/pancakes';
 
 type Brand = { id: string; name: string };
 type Category = { id: string; name: string; brand_id: string; is_flavour: boolean };
@@ -444,6 +446,8 @@ function ItemsPageInner() {
           </div>
         </div>
       )}
+
+      {brandId === PANCAKES_BRAND_ID && <PancakePrepSettings canEdit={canEdit} />}
 
       {startFor && (
         <div className={styles.card} style={{ marginBottom: '1rem' }}>

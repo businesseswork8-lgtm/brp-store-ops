@@ -14,7 +14,7 @@ import { isBRStore } from '@/lib/br';
 type Row = {
   item_id: string; item_name: string; stock_group: string; uom: string; rista_unit: string | null;
   count_frequency: Frequency; rista_sku: string | null; rate: number | null;
-  opening_date: string; opening: number; received: number; wastage: number; used: number;
+  opening_date: string; opening: number; received: number; prep_in?: number; prep_out?: number; wastage: number; used: number;
   system_closing: number; closing_date: string; actual_closing: number;
   variance: number; variance_percent: number | null; variance_amount: number;
   days: number; days_with_sales_data: number; status: string;
@@ -473,6 +473,7 @@ function GeneralStockReport() {
                 <th>Shift Period (Open → Close)</th>
                 <th>Opening (Prev Close)</th>
                 <th>Received</th>
+                <th>Prep (+/−)</th>
                 <th>Wastage</th>
                 <th>Used (Rista)</th>
                 <th>Expected Close</th>
@@ -510,6 +511,11 @@ function GeneralStockReport() {
                       <div style={{ fontSize: '0.72rem', color: 'var(--text-secondary)' }}>({fmt(r.opening_date)})</div>
                     </td>
                     <td>{d(r, r.received)}</td>
+                    <td style={{ whiteSpace: 'nowrap', fontSize: '0.82rem' }}>
+                      {Number(r.prep_in || 0) > 0 && <div style={{ color: 'var(--success)' }}>+{d(r, Number(r.prep_in))}</div>}
+                      {Number(r.prep_out || 0) > 0 && <div style={{ color: 'var(--warning)' }}>−{d(r, Number(r.prep_out))}</div>}
+                      {!Number(r.prep_in || 0) && !Number(r.prep_out || 0) && '—'}
+                    </td>
                     <td>{d(r, r.wastage)}</td>
                     <td>{d(r, r.used)}</td>
                     <td>{d(r, r.system_closing)}</td>
