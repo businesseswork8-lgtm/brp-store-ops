@@ -7,6 +7,7 @@ import { istDate, addDays, displayDate, formatTime, isLateNightShift } from '@/l
 import { Frequency, isDue } from '@/lib/stock/schedule';
 import styles from './store.module.css';
 import { isBRStore, repairLateNightBRCounts } from '@/lib/br';
+import { isPancakesStore } from '@/lib/pancakes';
 
 type Step = {
   id: string;
@@ -59,6 +60,8 @@ export default function TonightPage() {
   });
 
   const br = isBRStore(store);
+  const pancakes = isPancakesStore(store);
+  const unifiedWeigh = br || pancakes;
   const today = istDate();
   const isLateNight = isLateNightShift();
 
@@ -107,11 +110,15 @@ export default function TonightPage() {
       todaySalesNet: null as number | null,
     };
 
-    if (isBRStore(store)) {
+    if (isBRStore(store) || isPancakesStore(store)) {
+      const isBR = isBRStore(store);
       const [{ count: fl }, { data: weighed }, { data: todaySales }] = await Promise.all([
-        supabase.from('items').select('id, item_categories!inner(brand_id, is_flavour)', { count: 'exact', head: true })
-          .eq('is_active', true).eq('item_categories.brand_id', store.brand_id).eq('item_categories.is_flavour', true),
-        supabase.from('br_flavour_counts').select('session, created_at, updated_at')
+        isBR
+          ? supabase.from('items').select('id, item_categories!inner(brand_id, is_flavour)', { count: 'exact', head: true })
+              .eq('is_active', true).eq('item_categories.brand_id', store.brand_id).eq('item_categories.is_flavour', true)
+          : supabase.from('items').select('id, item_categories!inner(brand_id)', { count: 'exact', head: true })
+              .eq('is_active', true).eq('count_frequency', 'daily').eq('item_categories.brand_id', store.brand_id),
+        supabase.from(isBR ? 'br_flavour_counts' : 'pancake_stock_counts').select('session, created_at, updated_at')
           .eq('store_id', store.id).eq('count_date', today),
         supabase.from('daily_sales_summary').select('has_summary, has_items, net_sales, created_at')
           .eq('store_id', store.id).eq('entry_date', today).maybeSingle(),
@@ -214,29 +221,29 @@ export default function TonightPage() {
     {
       id: 'open',
       when: 'Opening',
-      title: 'Weigh ice cream',
+      title: br ? 'Weigh ice cream' : 'Weigh daily stock',
       text: s.flavours > 0 && s.opened >= s.flavours
-        ? `All ${s.flavours} flavours weighed at ${s.openedTime}`
+        ? `All ${s.flavours} ${br ? 'flavours' : 'items'} weighed at ${s.openedTime}`
         : s.opened > 0
           ? `${s.opened} of ${s.flavours} weighed · Last at ${s.openedTime}`
-          : s.flavours > 0 ? `Weigh ${s.flavours} tubs before store opening` : 'No flavours set up',
+          : s.flavours > 0 ? `Weigh ${s.flavours} ${br ? 'tubs' : 'tracked items'} before store opening` : `No ${br ? 'flavours' : 'items'} set up`,
       done: s.flavours > 0 && s.opened >= s.flavours,
       href: '/store/count',
-      icon: '🍨',
+      icon: br ? '🍨' : '🥞',
       time: s.openedTime,
     },
     {
       id: 'close',
       when: 'Closing',
-      title: 'Weigh ice cream',
+      title: br ? 'Weigh ice cream' : 'Weigh daily stock',
       text: s.flavours > 0 && s.closed >= s.flavours
-        ? `All ${s.flavours} flavours weighed at ${s.closedTime}`
+        ? `All ${s.flavours} ${br ? 'flavours' : 'items'} weighed at ${s.closedTime}`
         : s.closed > 0
           ? `${s.closed} of ${s.flavours} weighed · Last at ${s.closedTime}`
-          : 'Weigh all tubs after last bill at closing',
+          : `Weigh all ${br ? 'tubs' : 'tracked items'} after last bill at closing`,
       done: s.flavours > 0 && s.closed >= s.flavours,
       href: '/store/count',
-      icon: '🍨',
+      icon: br ? '🍨' : '🥞',
       time: s.closedTime,
     },
     {
@@ -322,7 +329,7 @@ export default function TonightPage() {
     },
   ];
 
-  const steps = br ? brSteps : generalSteps;
+  const steps = unifiedWeigh ? brSteps : generalSteps;
   const doneCount = steps.filter(x => x.done).length;
 
   return (

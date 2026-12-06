@@ -9,7 +9,9 @@ import { displayUnit, toDisplay } from '@/lib/stock/units';
 import styles from '../super-admin.module.css';
 import { CompanyTally } from './CompanyTally';
 import { BRReport } from './BRReport';
+import { PancakesReport } from './PancakesReport';
 import { isBRStore } from '@/lib/br';
+import { isPancakesStore } from '@/lib/pancakes';
 
 type Row = {
   item_id: string; item_name: string; stock_group: string; uom: string; rista_unit: string | null;
@@ -100,7 +102,7 @@ export default function StockReportPage() {
         </div>
       )}
 
-      {isBRStore(store) ? <BRReport /> : <GeneralStockReport />}
+      {isBRStore(store) ? <BRReport /> : isPancakesStore(store) ? <PancakesReport /> : <GeneralStockReport />}
     </div>
   );
 }
