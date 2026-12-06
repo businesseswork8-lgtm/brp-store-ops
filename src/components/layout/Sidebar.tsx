@@ -22,6 +22,7 @@ const storeLinks: NavLink[] = [
   { href: '/store', label: 'Tonight', icon: '📋' },
   { href: '/store/cash-tally', label: 'Cash', icon: '💰' },
   { href: '/store/count', label: 'Stock', icon: '📦', also: ['/store/deliveries', '/store/wastage'] },
+  { href: '/store/replacements', label: 'Replacements', icon: '🔄' },
   { href: '/store/upload', label: 'Upload Rista Files', icon: '📄' },
   daySummaryLink,
 ];
@@ -33,6 +34,7 @@ const overviewLinks: NavLink[] = [
   { href: '/super-admin', label: 'All Stores', icon: '🏬' },
   daySummaryLink,
   { href: '/analytics/sales', label: 'Sales', icon: '💹', also: ['/analytics/trends'] },
+  { href: '/analytics/discounts', label: 'Weekly Discounts', icon: '🏷️' },
   { href: '/super-admin/stock-report', label: 'Stock Report', icon: '📊' },
 ];
 const itemsLink: NavLink = { href: '/super-admin/items', label: 'Items & Products', icon: '🧾', also: ['/super-admin/flavours'] };
@@ -48,7 +50,7 @@ function groupsForRole(role: Profile['role'], canEdit: boolean) {
   }
   if (role === 'admin') {
     return [
-      { group: 'Overview', links: overviewLinks },
+      { group: 'Overview', links: canEdit ? [overviewLinks[0], liveAuditLink, ...overviewLinks.slice(1)] : overviewLinks },
       ...(canEdit ? [{ group: 'Store Work', links: storeLinks.filter(l => l.href !== '/store/eod-report') }] : []),
       { group: 'Settings', links: [itemsLink] },
     ];

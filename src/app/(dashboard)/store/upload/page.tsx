@@ -3,6 +3,13 @@
 import React, { useEffect, useRef, useState } from 'react';
 import Link from 'next/link';
 import { parseRistaPOSFile, ParsedPOSReport } from '@/lib/services/rista-parser';
+import {
+  isDiscountReportFile,
+  parseRistaDiscountReport,
+  ParsedWeeklyDiscountReport,
+  getDefaultTargetWeek,
+  formatWeekDate,
+} from '@/lib/services/discount-parser';
 import { parseConsumption, ParsedConsumption } from '@/lib/stock/rista-consumption';
 import { isMonthEndAudit, parseMonthEndAudit, AuditLine } from '@/lib/stock/audit-files';
 import { canEditStore, useActiveStore } from '@/lib/hooks/useActiveStore';
@@ -13,6 +20,7 @@ import { isBRStore } from '@/lib/br';
 type Parsed = ParsedPOSReport & { fileName: string };
 type Usage = ParsedConsumption & { fileName: string };
 type MonthEnd = { lines: AuditLine[]; warnings: string[]; fileName: string };
+type WeeklyDiscount = ParsedWeeklyDiscountReport & { fileName: string; rawFile: File };
 
 /** Rista "Consumption Variance" = what sales used, per material. */
 const isUsageFile = (name: string, text: string) =>
@@ -46,6 +54,7 @@ export default function UploadPage() {
   const [files, setFiles] = useState<Parsed[]>([]);
   const [usage, setUsage] = useState<Usage | null>(null);
   const [audit, setAudit] = useState<MonthEnd | null>(null);
+  const [discountReport, setDiscountReport] = useState<WeeklyDiscount | null>(null);
 
   // Target date selection state (defaults to active shift operating date)
   const [itemsDate, setItemsDate] = useState(activeShiftDate);
@@ -64,6 +73,7 @@ export default function UploadPage() {
       setFiles([]);
       setUsage(null);
       setAudit(null);
+      setDiscountReport(null);
       setMessage(null);
       setItemsDate(istDate());
       setAuditDate(istDate());
@@ -88,6 +98,7 @@ export default function UploadPage() {
     const newFiles: Parsed[] = [...files];
     let use: Usage | null = usage;
     let aud: MonthEnd | null = audit;
+    let disc: WeeklyDiscount | null = discountReport;
 
     for (const file of Array.from(list).slice(0, 5)) {
       try {
@@ -97,6 +108,8 @@ export default function UploadPage() {
           aud = { ...parseMonthEndAudit(buf), fileName: file.name };
         } else if (isUsageFile(file.name, head)) {
           use = { ...parseConsumption(buf, file.name), fileName: file.name };
+        } else if (isDiscountReportFile(file.name, head)) {
+          disc = { ...parseRistaDiscountReport(buf, file.name), fileName: file.name, rawFile: file };
         } else {
           const parsedItem = { ...parseRistaPOSFile(buf, file.name), fileName: file.name, rawFile: file };
           if (parsedItem.date && !userPickedDateRef.current) {
@@ -115,6 +128,7 @@ export default function UploadPage() {
     setFiles(newFiles);
     setUsage(use);
     setAudit(aud);
+    setDiscountReport(disc);
   };
 
   // ---- validation ----
@@ -166,6 +180,32 @@ export default function UploadPage() {
         problems.push(`"${usage.fileName}" has been renamed. Please upload it exactly as Rista downloaded it.`);
       }
     }
+    if (discountReport) {
+      problems.push(...discountReport.warnings.map(w => `${discountReport.fileName}: ${w}`));
+      const expected = store.rista_branch_name;
+      if (!expected) {
+        problems.push(`The Rista branch name for ${store.name} is not set yet. Ask the Super Admin to set it.`);
+      } else if (!discountReport.branch) {
+        problems.push(`"${discountReport.fileName}" does not contain a Branch Name. Please export it directly from Rista.`);
+      } else if (norm(discountReport.branch) !== norm(expected)) {
+        problems.push(`"${discountReport.fileName}" is from "${discountReport.branch}", but this store is ${store.name} ("${expected}"). Please download the report for this store.`);
+      }
+
+      const expectedWeek = getDefaultTargetWeek(todayCal);
+      if (!discountReport.minDate || !discountReport.maxDate) {
+        problems.push(
+          `No valid Business Dates found in "${discountReport.fileName}". Please export Rista "Discounts By Transaction" for Monday ${formatWeekDate(expectedWeek.weekStart)} to Sunday ${formatWeekDate(expectedWeek.weekEnd)}.`
+        );
+      } else if (!discountReport.isSingleMonSunWeek || !discountReport.weekStart || !discountReport.weekEnd) {
+        problems.push(
+          `Wrong date range in "${discountReport.fileName}" (${formatWeekDate(discountReport.minDate)} to ${formatWeekDate(discountReport.maxDate)}). Weekly discount breakup must be for a single Monday–Sunday week. Please export Rista "Discounts By Transaction" for ${formatWeekDate(expectedWeek.weekStart)} to ${formatWeekDate(expectedWeek.weekEnd)}.`
+        );
+      } else if (!isEditor && discountReport.weekStart !== expectedWeek.weekStart) {
+        problems.push(
+          `Wrong week in "${discountReport.fileName}" (${formatWeekDate(discountReport.weekStart)} to ${formatWeekDate(discountReport.weekEnd)}). Please upload the report for ${formatWeekDate(expectedWeek.weekStart)} to ${formatWeekDate(expectedWeek.weekEnd)} (Monday to Sunday).`
+        );
+      }
+    }
   }
 
   if (audit) {
@@ -178,14 +218,14 @@ export default function UploadPage() {
 
   const canSave = Boolean(
     store &&
-    (files.length > 0 || usage || audit) &&
-    (effectiveDate || isMultiDaySummary || audit) &&
+    (files.length > 0 || usage || audit || discountReport) &&
+    (effectiveDate || isMultiDaySummary || audit || discountReport) &&
     problems.length === 0
   );
 
   // ---- save ----
   const handleSave = async () => {
-    if (!store || (!effectiveDate && !isMultiDaySummary && !audit)) return;
+    if (!store || (!effectiveDate && !isMultiDaySummary && !audit && !discountReport)) return;
     setSaving(true);
     setMessage(null);
     try {
@@ -286,16 +326,54 @@ export default function UploadPage() {
         auditNote = ` Month-end count saved (${auditDate}) for ${r.saved} tracked items (${r.in_file - r.saved} in the file aren't tracked in the app).`;
       }
 
+      // 5. Weekly Discount Breakup (Monday-Sunday)
+      if (discountReport && discountReport.weekStart && discountReport.weekEnd) {
+        await supabase.storage
+          .from('rista-uploads')
+          .upload(
+            `${store.id}/discounts-${discountReport.weekStart}_to_${discountReport.weekEnd}/${discountReport.fileName}`,
+            discountReport.rawFile,
+            { upsert: true }
+          )
+          .catch(() => {});
+
+        const { error } = await supabase.from('weekly_discount_reports').upsert(
+          {
+            store_id: store.id,
+            week_start: discountReport.weekStart,
+            week_end: discountReport.weekEnd,
+            file_name: discountReport.fileName,
+            total_discount: discountReport.total_discount,
+            swiggy_discount: discountReport.swiggy_discount,
+            zomato_discount: discountReport.zomato_discount,
+            student_discount: discountReport.student_discount,
+            brand_promo_discount: discountReport.brand_promo_discount,
+            voucher_loyalty_discount: discountReport.voucher_loyalty_discount,
+            personal_relatives_discount: discountReport.personal_relatives_discount,
+            other_discount: discountReport.other_discount,
+            transaction_count: discountReport.transaction_count,
+            code_breakdown: discountReport.code_breakdown,
+            personal_details: discountReport.personal_details,
+            student_details: discountReport.student_details,
+            daily_totals: discountReport.daily_totals,
+            submitted_by_profile_id: user.id,
+          },
+          { onConflict: 'store_id,week_start' }
+        );
+        if (error) throw error;
+      }
+
       const what = [
         summary && (isMultiDaySummary ? `Sales Summary (${summary.dailySummaries?.length} days)` : 'Sales Summary'),
         items && 'Sales By Items',
         usage && 'Rista usage',
         audit && 'Month-end audit',
+        discountReport && `Weekly Discounts (${discountReport.weekStart} to ${discountReport.weekEnd})`,
       ].filter(Boolean).join(' + ');
 
       const dateText = isMultiDaySummary && summary?.dates.length
         ? `, ${summary.dates[0]} to ${summary.dates[summary.dates.length - 1]}`
-        : effectiveDate ? `, ${effectiveDate}` : '';
+        : (files.length > 0 || usage) && effectiveDate ? `, ${effectiveDate}` : '';
 
       setMessage({
         type: 'success',
@@ -304,6 +382,7 @@ export default function UploadPage() {
       setFiles([]);
       setUsage(null);
       setAudit(null);
+      setDiscountReport(null);
       userPickedDateRef.current = false;
       if (inputRef.current) inputRef.current.value = '';
     } catch (err) {
@@ -364,15 +443,15 @@ export default function UploadPage() {
           </div>
           {isBRStore(store) ? (
             <p className={styles.subtitle}>
-              At closing, download these two from Rista and upload together:
+              At closing, download from Rista and upload:
               <br />
-              <strong>1. Sales Summary</strong> &nbsp;•&nbsp; <strong>2. Sales By Items</strong> (records flavour quantities sold)
+              <strong>1. Sales Summary</strong> &nbsp;•&nbsp; <strong>2. Sales By Items</strong> &nbsp;•&nbsp; <strong>3. Weekly Discounts By Transaction (Mon–Sun)</strong>
             </p>
           ) : (
             <p className={styles.subtitle}>
-              Download from Rista and upload together:
+              Download from Rista and upload:
               <br />
-              <strong>1. Sales Summary</strong> &nbsp;•&nbsp; <strong>2. Consumption Variance</strong>
+              <strong>1. Sales Summary</strong> &nbsp;•&nbsp; <strong>2. Consumption Variance</strong> &nbsp;•&nbsp; <strong>3. Weekly Discounts By Transaction (Mon–Sun)</strong>
             </p>
           )}
         </div>
@@ -491,12 +570,12 @@ export default function UploadPage() {
         />
         <div className={styles.dropIcon}>📁</div>
         <h3 className={styles.dropTitle}>
-          {files.length || usage || audit
-            ? [...files.map(f => f.fileName), usage?.fileName, audit?.fileName].filter(Boolean).join(', ')
+          {files.length || usage || audit || discountReport
+            ? [...files.map(f => f.fileName), usage?.fileName, audit?.fileName, discountReport?.fileName].filter(Boolean).join(', ')
             : 'Tap to choose file(s) from phone, or drag here'}
         </h3>
         <p className={styles.dropSubtitle}>
-          Pick Sales Summary, Sales By Items, or both at once. Month-end audit file goes here too.
+          Pick Sales Summary, Sales By Items, Consumption Variance, or Weekly Discounts By Transaction (Mon–Sun).
         </p>
       </div>
 
@@ -557,9 +636,25 @@ export default function UploadPage() {
             </div>
           </div>
         )}
+
+        <div className={`${styles.fileCard} ${discountReport ? styles.fileCardReady : ''}`}>
+          <div className={styles.fileCardHeader}>
+            <span className={styles.fileCardTitle}>
+              {discountReport ? '✓' : '3.'} Weekly Discounts (Mon–Sun)
+            </span>
+            <span className={styles.fileCardStatusBadge}>
+              {discountReport ? 'Ready' : 'Weekly breakup'}
+            </span>
+          </div>
+          <div className={styles.fileCardMeta}>
+            {discountReport
+              ? `${discountReport.fileName} · ${discountReport.weekStart && discountReport.weekEnd ? `${formatShortDate(discountReport.weekStart)} – ${formatShortDate(discountReport.weekEnd)}` : 'Check dates'} · ${inr(discountReport.total_discount)}`
+              : 'Rista "Discounts By Transaction" exported for Monday to Sunday'}
+          </div>
+        </div>
       </div>
 
-      {(files.length > 0 || usage || audit) && (
+      {(files.length > 0 || usage || audit || discountReport) && (
         <div className={styles.clearRow}>
           <button
             type="button"
@@ -568,6 +663,7 @@ export default function UploadPage() {
               setFiles([]);
               setUsage(null);
               setAudit(null);
+              setDiscountReport(null);
               setMessage(null);
               userPickedDateRef.current = false;
             }}
@@ -601,7 +697,7 @@ export default function UploadPage() {
           ))}
 
           {store && !store.rista_branch_name && profile?.role === 'super_admin' && (() => {
-            const fromFile = files.find(f => f.branch)?.branch || usage?.branch;
+            const fromFile = files.find(f => f.branch)?.branch || usage?.branch || discountReport?.branch;
             if (!fromFile) return null;
             return (
               <button
@@ -623,7 +719,7 @@ export default function UploadPage() {
       )}
 
       {/* Details & Financial Overview */}
-      {(files.length > 0 || usage || audit) && (
+      {(files.length > 0 || usage || audit || discountReport) && (
         <div className={styles.card}>
           <div className={styles.factRow}>
             <div className={styles.factBox}>
@@ -706,6 +802,48 @@ export default function UploadPage() {
                   <div className={styles.factBox}>
                     <span className={styles.factLabel}>Other</span>
                     <strong className={styles.factValue}>{inr(s.other_online_amount)}</strong>
+                  </div>
+                )}
+              </div>
+            </>
+          )}
+
+          {discountReport && (
+            <>
+              <h3 className={styles.sectionTitle}>🏷️ Weekly Discount Breakup ({discountReport.weekStart && discountReport.weekEnd ? `${formatShortDate(discountReport.weekStart)} – ${formatShortDate(discountReport.weekEnd)}` : 'Invalid Date Range'})</h3>
+              <div className={styles.factGrid}>
+                <div className={styles.factBox}>
+                  <span className={styles.factLabel}>Total Discount</span>
+                  <strong className={styles.factValue}>{inr(discountReport.total_discount)}</strong>
+                </div>
+                <div className={styles.factBox}>
+                  <span className={styles.factLabel}>Swiggy</span>
+                  <strong className={styles.factValue}>{inr(discountReport.swiggy_discount)}</strong>
+                </div>
+                <div className={styles.factBox}>
+                  <span className={styles.factLabel}>Zomato</span>
+                  <strong className={styles.factValue}>{inr(discountReport.zomato_discount)}</strong>
+                </div>
+                <div className={styles.factBox}>
+                  <span className={styles.factLabel}>Student</span>
+                  <strong className={styles.factValue}>{inr(discountReport.student_discount)}</strong>
+                </div>
+                <div className={styles.factBox}>
+                  <span className={styles.factLabel}>Brand Promo</span>
+                  <strong className={styles.factValue}>{inr(discountReport.brand_promo_discount)}</strong>
+                </div>
+                <div className={styles.factBox}>
+                  <span className={styles.factLabel}>Vouchers / Loyalty</span>
+                  <strong className={styles.factValue}>{inr(discountReport.voucher_loyalty_discount)}</strong>
+                </div>
+                <div className={styles.factBox}>
+                  <span className={styles.factLabel}>Relatives / Personal / Staff</span>
+                  <strong className={styles.factValue}>{inr(discountReport.personal_relatives_discount)}</strong>
+                </div>
+                {discountReport.other_discount > 0 && (
+                  <div className={styles.factBox}>
+                    <span className={styles.factLabel}>Other</span>
+                    <strong className={styles.factValue}>{inr(discountReport.other_discount)}</strong>
                   </div>
                 )}
               </div>
