@@ -7,8 +7,14 @@ import { displayUnit, fromDisplay, toDisplay } from '@/lib/stock/units';
 import styles from '../store.module.css';
 import { canEditStore, useActiveStore } from '@/lib/hooks/useActiveStore';
 import { istDate, displayDate, shortDate, formatTime } from '@/lib/dates';
-import { isBRStore } from '@/lib/br';
-import { FULL_BOX_GRAMS } from '@/lib/icecream';
+import { isBRStore, isRollCakeItem } from '@/lib/br';
+import {
+  BulkTub,
+  EMPTY_BOX_GRAMS,
+  FULL_BOX_GRAMS,
+  MAX_SEALED_BOX_GROSS_GRAMS,
+  parseScaleGrossGrams,
+} from '@/lib/icecream';
 import { fetchStoreStaff } from '@/lib/staff';
 
 const MOVES = [
@@ -57,14 +63,17 @@ type Delivery = {
 
 type EditModalState = {
   id: string;
+  itemId: string;
   itemName: string;
   isBox: boolean;
+  isIceCreamBulk: boolean;
   fullBoxGrams: number;
   uom: string;
   ristaUnit: string | null;
   unit: string;
   entry_date: string;
   qty: string;
+  tubWeights: Array<{ id?: string; gross: string; status?: string }>;
   movement: Move;
   staff_member_id: string;
   po_reference: string;
@@ -103,6 +112,12 @@ export default function DeliveriesPage() {
   const [note, setNote] = useState('');
   const [search, setSearch] = useState('');
   const [qty, setQty] = useState<Record<string, string>>({});
+  // Per-box scale (gross) weights for incoming ice cream/gelato bulks: itemId -> string[]
+  const [boxWeights, setBoxWeights] = useState<Record<string, string[]>>({});
+  // Selected sealed tub IDs for Transfer OUT: itemId -> string[]
+  const [selectedOutTubIds, setSelectedOutTubIds] = useState<Record<string, string[]>>({});
+  // All tracked bulk tubs for this BR store
+  const [allTubs, setAllTubs] = useState<BulkTub[]>([]);
 
   // Search filter for dates list
   const [dateSearch, setDateSearch] = useState('');
@@ -127,21 +142,92 @@ export default function DeliveriesPage() {
     return Number(i.tare_grams || 0) > 0;
   }, []);
 
-  // Fetch all deliveries for the store (to list all dates stock was received)
+  const isIceCreamBulk = useCallback(
+    (i: { name?: string | null; category_name?: string | null; tare_grams?: number; boxes?: number | null }) =>
+      isBRStore(store) && isBox(i) && !isRollCakeItem(i.name, i.category_name),
+    [store, isBox]
+  );
+
+  const sealedTubsByItem = useMemo(() => {
+    const map: Record<string, BulkTub[]> = {};
+    for (const t of allTubs) {
+      if (t.status !== 'sealed') continue;
+      if (!map[t.item_id]) map[t.item_id] = [];
+      map[t.item_id].push(t);
+    }
+    return map;
+  }, [allTubs]);
+
+  const tubsByPO = useMemo(() => {
+    const map: Record<string, BulkTub[]> = {};
+    for (const t of allTubs) {
+      if (!t.purchase_order_id) continue;
+      if (!map[t.purchase_order_id]) map[t.purchase_order_id] = [];
+      map[t.purchase_order_id].push(t);
+    }
+    return map;
+  }, [allTubs]);
+
+  const handleQtyChange = (item: Item, val: string) => {
+    setQty(q => ({ ...q, [item.id]: val }));
+    if (isIceCreamBulk(item) && move !== 'transfer_out') {
+      const n = Math.max(0, Math.min(30, parseInt(val, 10) || 0));
+      setBoxWeights(prev => {
+        const cur = prev[item.id] || [];
+        if (n === 0) {
+          const next = { ...prev };
+          delete next[item.id];
+          return next;
+        }
+        const resized = Array.from({ length: n }, (_, idx) => cur[idx] ?? '');
+        return { ...prev, [item.id]: resized };
+      });
+    }
+  };
+
+  const handleBoxWeightChange = (itemId: string, idx: number, val: string) => {
+    const cleaned = val.replace(/[^0-9.]/g, '');
+    setBoxWeights(prev => {
+      const arr = [...(prev[itemId] || [])];
+      arr[idx] = cleaned;
+      return { ...prev, [itemId]: arr };
+    });
+  };
+
+  const toggleOutTub = (itemId: string, tubId: string) => {
+    setSelectedOutTubIds(prev => {
+      const cur = prev[itemId] || [];
+      const nextIds = cur.includes(tubId) ? cur.filter(x => x !== tubId) : [...cur, tubId];
+      setQty(q => ({ ...q, [itemId]: nextIds.length > 0 ? String(nextIds.length) : '' }));
+      return { ...prev, [itemId]: nextIds };
+    });
+  };
+
+  // Fetch all deliveries & bulk tubs for the store
   const fetchDeliveries = useCallback(async (storeId: string) => {
-    const { data, error } = await supabase
-      .from('purchase_orders')
-      .select('id, store_id, item_id, entry_date, quantity, boxes, movement, created_at, po_reference, staff_member_id, items(id, name, uom, tare_grams, full_box_grams, rista_unit), staff_members(id, name)')
-      .eq('store_id', storeId)
-      .order('entry_date', { ascending: false })
-      .order('created_at', { ascending: false })
-      .limit(3000);
+    const [{ data, error }, { data: tubRows }] = await Promise.all([
+      supabase
+        .from('purchase_orders')
+        .select('id, store_id, item_id, entry_date, quantity, boxes, movement, created_at, po_reference, staff_member_id, items(id, name, uom, tare_grams, full_box_grams, rista_unit), staff_members(id, name)')
+        .eq('store_id', storeId)
+        .order('entry_date', { ascending: false })
+        .order('created_at', { ascending: false })
+        .limit(3000),
+      supabase
+        .from('br_bulk_tubs')
+        .select('*')
+        .eq('store_id', storeId)
+        .order('received_date', { ascending: true })
+        .order('created_at', { ascending: true })
+        .limit(5000),
+    ]);
 
     if (error) {
       console.error('Error fetching deliveries:', error);
       showToast('Could not load deliveries: ' + error.message, 'error');
     }
     setAllDeliveries((data || []) as unknown as Delivery[]);
+    setAllTubs((tubRows || []) as unknown as BulkTub[]);
   }, [supabase]);
 
   // Initial load
@@ -158,6 +244,8 @@ export default function DeliveriesPage() {
       setStaff('');
       setNote('');
       setQty({});
+      setBoxWeights({});
+      setSelectedOutTubIds({});
       setEditItem(null);
       setCustomNewDate('');
     }
@@ -258,6 +346,8 @@ export default function DeliveriesPage() {
     setViewMode('date_detail');
     setShowAddForm(false);
     setQty({});
+    setBoxWeights({});
+    setSelectedOutTubIds({});
     setSearch('');
   };
 
@@ -271,7 +361,23 @@ export default function DeliveriesPage() {
 
     const entryDateToUse = selectedDate;
 
-    const rows = [];
+    type PreparedRow = {
+      po: {
+        store_id: string;
+        item_id: string;
+        entry_date: string;
+        quantity: number;
+        boxes: number | null;
+        movement: Move;
+        supplier_name: string | null;
+        po_reference: string | null;
+        staff_member_id: string;
+      };
+      newTubs?: Array<{ gross_grams: number; tare_grams: number; net_grams: number; fill_variance_grams: number }>;
+      outTubIds?: string[];
+    };
+
+    const prepared: PreparedRow[] = [];
     for (const id of filledIds) {
       const item = items.find(i => i.id === id);
       if (!item) continue;
@@ -279,29 +385,153 @@ export default function DeliveriesPage() {
       if (isNaN(n) || n < 0) { showToast(`Check the number for ${item.name}`, 'error'); return; }
       if (n === 0) continue;
       if (isBox(item) && !Number.isInteger(n)) { showToast(`${item.name}: enter whole boxes`, 'error'); return; }
-      rows.push({
-        store_id: store.id,
-        item_id: item.id,
-        entry_date: entryDateToUse,
-        quantity: isBox(item) ? n * getFullBoxGrams(item) : fromDisplay(n, item.rista_unit, item.uom),
-        boxes: isBox(item) ? n : null,
-        movement: move,
-        supplier_name: move === 'received' ? 'Warehouse' : null,
-        po_reference: note.trim() || null,
-        staff_member_id: staff,
-      });
+
+      if (isIceCreamBulk(item)) {
+        const tare = Number(item.tare_grams) > 0 ? Number(item.tare_grams) : EMPTY_BOX_GRAMS;
+        const std = getFullBoxGrams(item);
+
+        if (move === 'transfer_out') {
+          const pickedIds = selectedOutTubIds[item.id] || [];
+          const avail = sealedTubsByItem[item.id] || [];
+          const pickedTubs = avail.filter(t => pickedIds.includes(t.id));
+          if (pickedTubs.length > n) {
+            showToast(`${item.name}: selected ${pickedTubs.length} boxes but quantity is ${n}`, 'error');
+            return;
+          }
+          const untrackedOut = Math.max(0, n - pickedTubs.length);
+          const totalNet = pickedTubs.reduce((s, t) => s + Number(t.net_grams), 0) + untrackedOut * std;
+          prepared.push({
+            po: {
+              store_id: store.id,
+              item_id: item.id,
+              entry_date: entryDateToUse,
+              quantity: Math.round(totalNet),
+              boxes: n,
+              movement: move,
+              supplier_name: null,
+              po_reference: note.trim() || null,
+              staff_member_id: staff,
+            },
+            outTubIds: pickedTubs.map(t => t.id),
+          });
+        } else {
+          const rawWeights = boxWeights[item.id] || [];
+          const tubsForItem: Array<{ gross_grams: number; tare_grams: number; net_grams: number; fill_variance_grams: number }> = [];
+          for (let idx = 0; idx < n; idx++) {
+            const raw = (rawWeights[idx] || '').trim();
+            if (!raw) {
+              showToast(`${item.name} Box #${idx + 1}: enter machine weight (with ${tare}g box)`, 'error');
+              return;
+            }
+            const gross = parseScaleGrossGrams(raw, true);
+            if (gross === null || gross <= tare || gross > MAX_SEALED_BOX_GROSS_GRAMS) {
+              showToast(`${item.name} Box #${idx + 1}: weight must be between ${tare + 1} g and ${MAX_SEALED_BOX_GROSS_GRAMS} g`, 'error');
+              return;
+            }
+            const net = gross - tare;
+            tubsForItem.push({
+              gross_grams: gross,
+              tare_grams: tare,
+              net_grams: net,
+              fill_variance_grams: net - std,
+            });
+          }
+          const totalNet = tubsForItem.reduce((s, t) => s + t.net_grams, 0);
+          prepared.push({
+            po: {
+              store_id: store.id,
+              item_id: item.id,
+              entry_date: entryDateToUse,
+              quantity: totalNet,
+              boxes: n,
+              movement: move,
+              supplier_name: move === 'received' ? 'Warehouse' : null,
+              po_reference: note.trim() || null,
+              staff_member_id: staff,
+            },
+            newTubs: tubsForItem,
+          });
+        }
+      } else {
+        prepared.push({
+          po: {
+            store_id: store.id,
+            item_id: item.id,
+            entry_date: entryDateToUse,
+            quantity: isBox(item) ? n * getFullBoxGrams(item) : fromDisplay(n, item.rista_unit, item.uom),
+            boxes: isBox(item) ? n : null,
+            movement: move,
+            supplier_name: move === 'received' ? 'Warehouse' : null,
+            po_reference: note.trim() || null,
+            staff_member_id: staff,
+          },
+        });
+      }
     }
-    if (!rows.length) { showToast('All numbers are 0 — nothing to save', 'error'); return; }
+    if (!prepared.length) { showToast('All numbers are 0 — nothing to save', 'error'); return; }
 
     setSaving(true);
     try {
       const { data: { user } } = await supabase.auth.getUser();
       if (!user) throw new Error('Session expired. Please log in again.');
-      const { error } = await supabase.from('purchase_orders').insert(rows.map(r => ({ ...r, submitted_by_profile_id: user.id })));
+
+      const { data: insertedPOs, error } = await supabase
+        .from('purchase_orders')
+        .insert(prepared.map(p => ({ ...p.po, submitted_by_profile_id: user.id })))
+        .select('id, item_id');
       if (error) throw error;
-      const boxesCount = rows.reduce((t, r) => t + (r.boxes || 0), 0);
-      showToast(`${rows.length} item${rows.length > 1 ? 's' : ''} saved for ${shortDate(entryDateToUse)}${boxesCount ? ` · ${boxesCount} boxes` : ''}`, 'success');
+
+      // Create tracked br_bulk_tubs rows for incoming ice cream bulks
+      const tubInserts: Array<Record<string, unknown>> = [];
+      const outIdsToMark: string[] = [];
+      prepared.forEach((p, idx) => {
+        const poId = insertedPOs?.[idx]?.id ?? null;
+        if (p.newTubs && p.newTubs.length > 0) {
+          for (const t of p.newTubs) {
+            tubInserts.push({
+              store_id: store.id,
+              item_id: p.po.item_id,
+              purchase_order_id: poId,
+              source: p.po.movement === 'transfer_in' ? 'transfer_in' : 'delivery',
+              received_date: entryDateToUse,
+              gross_grams: t.gross_grams,
+              tare_grams: t.tare_grams,
+              net_grams: t.net_grams,
+              standard_grams: FULL_BOX_GRAMS,
+              fill_variance_grams: t.fill_variance_grams,
+              status: 'sealed',
+              received_by_staff_id: staff,
+              submitted_by_profile_id: user.id,
+              notes: note.trim() || null,
+            });
+          }
+        }
+        if (p.outTubIds && p.outTubIds.length > 0) {
+          outIdsToMark.push(...p.outTubIds);
+        }
+      });
+
+      if (tubInserts.length > 0) {
+        const { error: tubErr } = await supabase.from('br_bulk_tubs').insert(tubInserts);
+        if (tubErr) throw tubErr;
+      }
+      if (outIdsToMark.length > 0) {
+        const { error: outErr } = await supabase
+          .from('br_bulk_tubs')
+          .update({
+            status: 'transferred_out',
+            transferred_out_date: entryDateToUse,
+            updated_at: new Date().toISOString(),
+          })
+          .in('id', outIdsToMark);
+        if (outErr) throw outErr;
+      }
+
+      const boxesCount = prepared.reduce((t, p) => t + (p.po.boxes || 0), 0);
+      showToast(`${prepared.length} item${prepared.length > 1 ? 's' : ''} saved for ${shortDate(entryDateToUse)}${boxesCount ? ` · ${boxesCount} boxes` : ''}`, 'success');
       setQty({});
+      setBoxWeights({});
+      setSelectedOutTubIds({});
       setNote('');
       setShowAddForm(false);
       await fetchDeliveries(store.id);
@@ -328,17 +558,22 @@ export default function DeliveriesPage() {
       : d.quantity;
 
     const fullBoxGrams = getFullBoxGrams({ name: d.items?.name, full_box_grams: d.items?.full_box_grams });
+    const bulkItem = isBRStore(store) && Boolean(isBoxItem) && !isRollCakeItem(d.items?.name, null);
+    const linkedTubs = tubsByPO[d.id] || [];
 
     setEditItem({
       id: d.id,
+      itemId: d.item_id,
       itemName: d.items?.name || 'Item',
       isBox: Boolean(isBoxItem),
+      isIceCreamBulk: bulkItem,
       fullBoxGrams,
       uom: d.items?.uom || 'grams',
       ristaUnit: d.items?.rista_unit || null,
       unit,
       entry_date: d.entry_date || today,
       qty: String(shownQty),
+      tubWeights: linkedTubs.map(t => ({ id: t.id, gross: String(t.gross_grams), status: t.status })),
       movement: (d.movement as Move) || 'received',
       staff_member_id: d.staff_member_id || d.staff_members?.id || '',
       po_reference: d.po_reference || '',
@@ -369,7 +604,28 @@ export default function DeliveriesPage() {
 
     setSavingEdit(true);
     try {
-      const quantity = editItem.isBox ? n * editItem.fullBoxGrams : fromDisplay(n, editItem.ristaUnit, editItem.uom);
+      let quantity = editItem.isBox ? n * editItem.fullBoxGrams : fromDisplay(n, editItem.ristaUnit, editItem.uom);
+
+      // If editing an ice cream bulk delivery with per-box gross weights, validate & sync br_bulk_tubs
+      const parsedEditTubs: Array<{ id?: string; gross: number; net: number; status?: string }> = [];
+      if (editItem.isIceCreamBulk && editItem.movement !== 'transfer_out' && editItem.tubWeights.length > 0) {
+        const resized = Array.from({ length: n }, (_, idx) => editItem.tubWeights[idx] || { gross: '' });
+        for (let idx = 0; idx < resized.length; idx++) {
+          const gross = parseScaleGrossGrams(resized[idx].gross, true);
+          if (gross === null || gross <= EMPTY_BOX_GRAMS || gross > MAX_SEALED_BOX_GROSS_GRAMS) {
+            showToast(`Box #${idx + 1}: enter valid weight (${EMPTY_BOX_GRAMS + 1}–${MAX_SEALED_BOX_GROSS_GRAMS} g)`, 'error');
+            setSavingEdit(false);
+            return;
+          }
+          parsedEditTubs.push({
+            id: resized[idx].id,
+            gross,
+            net: gross - EMPTY_BOX_GRAMS,
+            status: resized[idx].status,
+          });
+        }
+        quantity = parsedEditTubs.reduce((s, t) => s + t.net, 0);
+      }
 
       const { error } = await supabase
         .from('purchase_orders')
@@ -384,6 +640,46 @@ export default function DeliveriesPage() {
         .eq('id', editItem.id);
 
       if (error) throw error;
+
+      if (parsedEditTubs.length > 0) {
+        const existingIds = new Set(parsedEditTubs.map(t => t.id).filter(Boolean) as string[]);
+        const origIds = (tubsByPO[editItem.id] || []).map(t => t.id);
+        const removedIds = origIds.filter(id => !existingIds.has(id));
+        if (removedIds.length > 0) {
+          await supabase.from('br_bulk_tubs').delete().in('id', removedIds);
+        }
+        for (const t of parsedEditTubs) {
+          if (t.id) {
+            await supabase
+              .from('br_bulk_tubs')
+              .update({
+                gross_grams: t.gross,
+                net_grams: t.net,
+                fill_variance_grams: t.net - FULL_BOX_GRAMS,
+                received_date: editItem.entry_date,
+                updated_at: new Date().toISOString(),
+              })
+              .eq('id', t.id);
+          } else {
+            const { data: { user } } = await supabase.auth.getUser();
+            await supabase.from('br_bulk_tubs').insert({
+              store_id: store.id,
+              item_id: editItem.itemId,
+              purchase_order_id: editItem.id,
+              source: editItem.movement === 'transfer_in' ? 'transfer_in' : 'delivery',
+              received_date: editItem.entry_date,
+              gross_grams: t.gross,
+              tare_grams: EMPTY_BOX_GRAMS,
+              net_grams: t.net,
+              standard_grams: FULL_BOX_GRAMS,
+              fill_variance_grams: t.net - FULL_BOX_GRAMS,
+              status: 'sealed',
+              received_by_staff_id: editItem.staff_member_id || null,
+              submitted_by_profile_id: user?.id || null,
+            });
+          }
+        }
+      }
 
       showToast(`Updated ${editItem.itemName} (${shortDate(editItem.entry_date)})`, 'success');
       setEditItem(null);
@@ -420,6 +716,143 @@ export default function DeliveriesPage() {
   const term = search.trim().toLowerCase();
   const shown = items.filter(i => !term || i.name.toLowerCase().includes(term));
   const anyBox = items.some(isBox);
+
+  const renderItemEntryRow = (i: Item) => {
+    const v = qty[i.id] ?? '';
+    const n = Number(v);
+    const bulk = isIceCreamBulk(i);
+    const weights = boxWeights[i.id] || [];
+    const availSealed = sealedTubsByItem[i.id] || [];
+    const pickedOut = selectedOutTubIds[i.id] || [];
+    const tare = Number(i.tare_grams) > 0 ? Number(i.tare_grams) : EMPTY_BOX_GRAMS;
+
+    // Live net preview for incoming weighed ice cream bulks
+    let totalNet = 0;
+    let validCount = 0;
+    if (bulk && move !== 'transfer_out' && n > 0) {
+      for (let idx = 0; idx < n; idx++) {
+        const g = parseScaleGrossGrams(weights[idx] || '', true);
+        if (g !== null && g > tare) {
+          totalNet += g - tare;
+          validCount++;
+        }
+      }
+    }
+    const stdTotal = n > 0 ? n * getFullBoxGrams(i) : 0;
+    const fillDiff = validCount === n && n > 0 ? totalNet - stdTotal : null;
+
+    return (
+      <div key={i.id} className={styles.itemRow} style={{ flexDirection: 'column', alignItems: 'stretch', gap: '0.5rem' }}>
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '0.75rem', flexWrap: 'wrap' }}>
+          <div className={styles.itemInfo}>
+            <span className={styles.itemName}>{i.name}</span>
+            <span className={styles.badge}>{isBox(i) ? 'boxes' : displayUnit(i.rista_unit, i.uom)}</span>
+          </div>
+          <input
+            type="number"
+            inputMode={isBox(i) ? 'numeric' : 'decimal'}
+            min="0"
+            step={isBox(i) ? 1 : 'any'}
+            className={styles.input}
+            style={{ maxWidth: 110 }}
+            value={v}
+            placeholder="0"
+            aria-label={`${i.name} ${isBox(i) ? 'packed boxes' : 'quantity'} received`}
+            onChange={e => handleQtyChange(i, e.target.value)}
+            onWheel={e => e.currentTarget.blur()}
+          />
+        </div>
+
+        {/* Incoming Ice Cream Bulk: Per-box machine (gross) weights */}
+        {bulk && move !== 'transfer_out' && Number.isInteger(n) && n > 0 && (
+          <div style={{ padding: '0.6rem 0.75rem', background: 'rgba(95,107,255,0.06)', border: '1px solid rgba(95,107,255,0.22)', borderRadius: '8px', display: 'flex', flexDirection: 'column', gap: '0.45rem' }}>
+            <div style={{ fontSize: '0.75rem', color: 'var(--text-secondary)' }}>
+              ⚖️ Enter <strong>machine weight (with {tare}g box)</strong> for each bulk &amp; write it on the box:
+            </div>
+            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(150px, 1fr))', gap: '0.5rem' }}>
+              {Array.from({ length: n }).map((_, idx) => {
+                const rawW = weights[idx] ?? '';
+                const parsedG = rawW.trim() ? parseScaleGrossGrams(rawW, true) : null;
+                const netG = parsedG !== null && parsedG > tare ? parsedG - tare : null;
+                return (
+                  <label key={idx} style={{ display: 'flex', flexDirection: 'column', gap: '0.2rem', fontSize: '0.72rem', color: 'var(--text-secondary)' }}>
+                    <span>Box #{idx + 1} (scale g)</span>
+                    <input
+                      type="number"
+                      inputMode="decimal"
+                      step="any"
+                      min="0"
+                      className={styles.input}
+                      style={{ padding: '0.45rem 0.6rem', fontSize: '0.88rem' }}
+                      placeholder="e.g. 2730"
+                      value={rawW}
+                      onChange={e => handleBoxWeightChange(i.id, idx, e.target.value)}
+                      onWheel={e => e.currentTarget.blur()}
+                    />
+                    {netG !== null && (
+                      <span style={{ fontSize: '0.72rem', color: netG >= FULL_BOX_GRAMS ? '#69f0ae' : '#ffb74d' }}>
+                        Net {netG} g ({netG - FULL_BOX_GRAMS >= 0 ? '+' : ''}{netG - FULL_BOX_GRAMS} g)
+                      </span>
+                    )}
+                  </label>
+                );
+              })}
+            </div>
+            {validCount > 0 && (
+              <div style={{ fontSize: '0.78rem', color: 'var(--text-primary)', fontWeight: 600 }}>
+                Total net: {(totalNet / 1000).toFixed(2)} kg ({totalNet} g)
+                {fillDiff !== null && (
+                  <span style={{ marginLeft: '0.45rem', color: fillDiff >= 0 ? '#69f0ae' : '#ff8a80' }}>
+                    ({fillDiff >= 0 ? '+' : ''}{fillDiff} g vs std)
+                  </span>
+                )}
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* Transfer OUT Ice Cream Bulk: Pick which sealed box(es) are leaving */}
+        {bulk && move === 'transfer_out' && availSealed.length > 0 && (
+          <div style={{ padding: '0.55rem 0.7rem', background: 'rgba(255,23,68,0.06)', border: '1px solid rgba(255,23,68,0.22)', borderRadius: '8px' }}>
+            <div style={{ fontSize: '0.74rem', color: 'var(--text-secondary)', marginBottom: '0.4rem' }}>
+              Tap the sealed box(es) being transferred out (weight written on box):
+            </div>
+            <div style={{ display: 'flex', gap: '0.4rem', flexWrap: 'wrap' }}>
+              {availSealed.map(t => {
+                const picked = pickedOut.includes(t.id);
+                return (
+                  <button
+                    key={t.id}
+                    type="button"
+                    onClick={() => toggleOutTub(i.id, t.id)}
+                    style={{
+                      padding: '0.3rem 0.65rem',
+                      borderRadius: '999px',
+                      fontSize: '0.78rem',
+                      fontWeight: 600,
+                      cursor: 'pointer',
+                      border: picked ? '1px solid #ef4444' : '1px solid var(--border-color)',
+                      background: picked ? 'rgba(239,68,68,0.22)' : 'var(--bg-secondary)',
+                      color: picked ? '#fecaca' : 'var(--text-primary)',
+                    }}
+                  >
+                    {picked ? '✓ ' : ''}{Math.round(t.gross_grams)}g ({Math.round(t.net_grams)}g net)
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        )}
+
+        {/* Non-bulk box items (Roll Cakes) */}
+        {isBox(i) && !bulk && v.trim() !== '' && n > 0 && (
+          <div style={{ fontSize: '0.8rem', color: 'var(--text-secondary)' }}>
+            = {(n * getFullBoxGrams(i) / 1000).toFixed(2)} kg
+          </div>
+        )}
+      </div>
+    );
+  };
 
   return (
     <div className={styles.container}>
@@ -783,34 +1216,7 @@ export default function DeliveriesPage() {
 
               <div className={styles.formContainer}>
                 <div className={styles.itemGrid}>
-                  {shown.map(i => {
-                    const v = qty[i.id] ?? '';
-                    const n = Number(v);
-                    return (
-                      <div key={i.id} className={styles.itemRow}>
-                        <div className={styles.itemInfo}>
-                          <span className={styles.itemName}>{i.name}</span>
-                          <span className={styles.badge}>{isBox(i) ? 'boxes' : displayUnit(i.rista_unit, i.uom)}</span>
-                        </div>
-                        <input
-                          type="number"
-                          inputMode={isBox(i) ? 'numeric' : 'decimal'}
-                          min="0"
-                          step={isBox(i) ? 1 : 'any'}
-                          className={styles.input}
-                          value={v}
-                          placeholder="0"
-                          aria-label={`${i.name} ${isBox(i) ? 'packed boxes' : 'quantity'} received`}
-                          onChange={e => setQty(q => ({ ...q, [i.id]: e.target.value }))}
-                        />
-                        {isBox(i) && v.trim() !== '' && n > 0 && (
-                          <div style={{ fontSize: '0.8rem', color: 'var(--text-secondary)' }}>
-                            = {(n * getFullBoxGrams(i) / 1000).toFixed(2)} kg
-                          </div>
-                        )}
-                      </div>
-                    );
-                  })}
+                  {shown.map(i => renderItemEntryRow(i))}
                 </div>
               </div>
 
@@ -883,6 +1289,19 @@ export default function DeliveriesPage() {
                           <td style={{ fontWeight: 600 }}>
                             {shownQty} {unit}
                             {isBoxItem && <span style={{ color: 'var(--text-secondary)', fontWeight: 400, marginLeft: '0.4rem', fontSize: '0.85rem' }}>= {(Number(d.quantity) / 1000).toFixed(2)} kg</span>}
+                            {(tubsByPO[d.id]?.length ?? 0) > 0 && (
+                              <div style={{ fontSize: '0.75rem', fontWeight: 500, color: '#9aa4ff', marginTop: '0.15rem' }}>
+                                📦 {tubsByPO[d.id].map(t => `${Math.round(t.gross_grams)}g`).join(', ')}
+                                {(() => {
+                                  const fv = tubsByPO[d.id].reduce((s, t) => s + Number(t.fill_variance_grams || 0), 0);
+                                  return fv !== 0 ? (
+                                    <span style={{ marginLeft: '0.35rem', color: fv > 0 ? '#69f0ae' : '#ff8a80' }}>
+                                      ({fv > 0 ? '+' : ''}{Math.round(fv)}g vs std)
+                                    </span>
+                                  ) : null;
+                                })()}
+                              </div>
+                            )}
                           </td>
                           <td>{d.staff_members?.name || '—'}</td>
                           <td style={{ color: d.po_reference ? 'inherit' : 'var(--text-secondary)' }}>{d.po_reference || '—'}</td>
@@ -924,7 +1343,7 @@ export default function DeliveriesPage() {
         <>
           <p className={styles.statusText} style={{ marginBottom: '1rem' }}>
             When stock arrives today, type the quantity next to <strong>every item that was received</strong> and press Save once.
-            {anyBox && <> Ice cream: enter number of <strong>packed boxes</strong> (1 box = {FULL_BOX_GRAMS} g; roll cake = 900 g, Iranian = 637 g).</>}
+            {anyBox && <> Ice cream bulks: enter boxes + <strong>machine weight (with {EMPTY_BOX_GRAMS}g box)</strong> for each bulk &amp; write it on the box. Roll cake: fixed 900 g (Iranian 637 g).</>}
           </p>
 
           <div className={styles.controls} style={{ display: 'flex', gap: '0.75rem', flexWrap: 'wrap', marginBottom: '1rem' }}>
@@ -957,34 +1376,7 @@ export default function DeliveriesPage() {
 
           <div className={styles.formContainer}>
             <div className={styles.itemGrid}>
-              {shown.map(i => {
-                const v = qty[i.id] ?? '';
-                const n = Number(v);
-                return (
-                  <div key={i.id} className={styles.itemRow}>
-                    <div className={styles.itemInfo}>
-                      <span className={styles.itemName}>{i.name}</span>
-                      <span className={styles.badge}>{isBox(i) ? 'boxes' : displayUnit(i.rista_unit, i.uom)}</span>
-                    </div>
-                    <input
-                      type="number"
-                      inputMode={isBox(i) ? 'numeric' : 'decimal'}
-                      min="0"
-                      step={isBox(i) ? 1 : 'any'}
-                      className={styles.input}
-                      value={v}
-                      placeholder="0"
-                      aria-label={`${i.name} ${isBox(i) ? 'packed boxes' : 'quantity'} received`}
-                      onChange={e => setQty(q => ({ ...q, [i.id]: e.target.value }))}
-                    />
-                    {isBox(i) && v.trim() !== '' && n > 0 && (
-                      <div style={{ fontSize: '0.8rem', color: 'var(--text-secondary)' }}>
-                        = {(n * getFullBoxGrams(i) / 1000).toFixed(2)} kg
-                      </div>
-                    )}
-                  </div>
-                );
-              })}
+              {shown.map(i => renderItemEntryRow(i))}
             </div>
           </div>
 
@@ -1037,6 +1429,19 @@ export default function DeliveriesPage() {
                           <td style={{ fontWeight: 600 }}>
                             {shownQty} {unit}
                             {isBoxItem && <span style={{ color: 'var(--text-secondary)', fontWeight: 400, marginLeft: '0.4rem', fontSize: '0.85rem' }}>= {(Number(d.quantity) / 1000).toFixed(2)} kg</span>}
+                            {(tubsByPO[d.id]?.length ?? 0) > 0 && (
+                              <div style={{ fontSize: '0.75rem', fontWeight: 500, color: '#9aa4ff', marginTop: '0.15rem' }}>
+                                📦 {tubsByPO[d.id].map(t => `${Math.round(t.gross_grams)}g`).join(', ')}
+                                {(() => {
+                                  const fv = tubsByPO[d.id].reduce((s, t) => s + Number(t.fill_variance_grams || 0), 0);
+                                  return fv !== 0 ? (
+                                    <span style={{ marginLeft: '0.35rem', color: fv > 0 ? '#69f0ae' : '#ff8a80' }}>
+                                      ({fv > 0 ? '+' : ''}{Math.round(fv)}g vs std)
+                                    </span>
+                                  ) : null;
+                                })()}
+                              </div>
+                            )}
                           </td>
                           <td>{d.staff_members?.name || '—'}</td>
                           <td style={{ color: d.po_reference ? 'inherit' : 'var(--text-secondary)' }}>{d.po_reference || '—'}</td>
@@ -1140,14 +1545,42 @@ export default function DeliveriesPage() {
                   min="0"
                   className={styles.input}
                   value={editItem.qty}
-                  onChange={e => setEditItem({ ...editItem, qty: e.target.value })}
+                  onChange={e => {
+                    const nextQty = e.target.value;
+                    if (editItem.isIceCreamBulk && editItem.tubWeights.length > 0) {
+                      const count = Math.max(0, Math.min(30, parseInt(nextQty, 10) || 0));
+                      const resized = Array.from({ length: count }, (_, idx) => editItem.tubWeights[idx] || { gross: '' });
+                      setEditItem({ ...editItem, qty: nextQty, tubWeights: resized });
+                    } else {
+                      setEditItem({ ...editItem, qty: nextQty });
+                    }
+                  }}
                   aria-label="Edit quantity"
                 />
-                {editItem.isBox && Number(editItem.qty) > 0 && (
+                {editItem.isIceCreamBulk && editItem.movement !== 'transfer_out' && editItem.tubWeights.length > 0 ? (
+                  <div style={{ marginTop: '0.6rem', display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(130px, 1fr))', gap: '0.5rem' }}>
+                    {editItem.tubWeights.map((tw, idx) => (
+                      <label key={idx} style={{ display: 'flex', flexDirection: 'column', gap: '0.2rem', fontSize: '0.75rem', color: 'var(--text-secondary)' }}>
+                        Box #{idx + 1} (scale g)
+                        <input
+                          type="number"
+                          inputMode="decimal"
+                          className={styles.input}
+                          value={tw.gross}
+                          onChange={e => {
+                            const next = [...editItem.tubWeights];
+                            next[idx] = { ...next[idx], gross: e.target.value.replace(/[^0-9.]/g, '') };
+                            setEditItem({ ...editItem, tubWeights: next });
+                          }}
+                        />
+                      </label>
+                    ))}
+                  </div>
+                ) : editItem.isBox && Number(editItem.qty) > 0 ? (
                   <div style={{ fontSize: '0.8rem', color: 'var(--text-secondary)', marginTop: '0.25rem' }}>
                     = {(Number(editItem.qty) * editItem.fullBoxGrams / 1000).toFixed(2)} kg
                   </div>
-                )}
+                ) : null}
               </div>
 
               {/* Movement Type */}

@@ -5,8 +5,17 @@ import Link from 'next/link';
 import styles from '@/app/(dashboard)/store/store.module.css';
 import { useActiveStore } from '@/lib/hooks/useActiveStore';
 import { istDate, addDays, displayDate, isLateNightShift, formatTime, formatDateTime } from '@/lib/dates';
-import { BoxEntry, boxEntryEmpty, boxNet, EMPTY_BOX_GRAMS, FULL_BOX_GRAMS } from '@/lib/icecream';
-import { Session, CabinetSide, grams, pickDailyTempSpotCheck, repairLateNightBRCounts } from '@/lib/br';
+import {
+  BOX_TRANSFER_WASTAGE_GRAMS,
+  BoxEntry,
+  BulkTub,
+  BulkTubOpenMode,
+  boxEntryEmpty,
+  boxNet,
+  EMPTY_BOX_GRAMS,
+  FULL_BOX_GRAMS,
+} from '@/lib/icecream';
+import { Session, CabinetSide, grams, isRollCakeItem, pickDailyTempSpotCheck, repairLateNightBRCounts } from '@/lib/br';
 import { StockTabs } from '@/components/store/StockTabs';
 import { CabinetPlanogram } from '@/components/store/CabinetPlanogram';
 import { fetchStoreStaff } from '@/lib/staff';
@@ -39,6 +48,13 @@ export function BRCount() {
   const [saving, setSaving] = useState(false);
   const [showPlanogram, setShowPlanogram] = useState(false);
   const [toast, setToast] = useState<{ message: string; type: 'success' | 'error' } | null>(null);
+  const [bulkTubs, setBulkTubs] = useState<BulkTub[]>([]);
+  const [openBulkModal, setOpenBulkModal] = useState<{
+    flavour: Flavour;
+    selectedTubId: string;
+    mode: BulkTubOpenMode;
+  } | null>(null);
+  const [savingBulkAction, setSavingBulkAction] = useState(false);
 
   const debounceTimers = useRef<Record<string, ReturnType<typeof setTimeout>>>({});
   const staffRef = useRef(staff);
@@ -74,17 +90,24 @@ export function BRCount() {
     }
 
     await repairLateNightBRCounts(supabase, store.id);
-    const [st, { data: rows }, { data: counts }, { data: inwardRows }] = await Promise.all([
+    const [st, { data: rows }, { data: counts }, { data: inwardRows }, { data: tubRows }] = await Promise.all([
       fetchStoreStaff(supabase, store.id),
       supabase.from('items')
         .select('id, name, tare_grams, full_box_grams, cabinet_side, cabinet_slot, item_categories!inner(brand_id, is_flavour, name, sort_order)')
         .eq('is_active', true).eq('item_categories.brand_id', store.brand_id).eq('item_categories.is_flavour', true)
         .order('name'),
-      supabase.from('br_flavour_counts').select('item_id, count_date, session, unopened_boxes, open_box_gross, grams, temperature_c, staff_member_id, created_at, updated_at')
+      supabase.from('br_flavour_counts').select('item_id, count_date, session, unopened_boxes, sealed_grams, open_box_gross, grams, temperature_c, staff_member_id, created_at, updated_at')
         .eq('store_id', store.id).gte('count_date', addDays(activeDate, -1)).lte('count_date', activeDate),
       supabase.from('purchase_orders').select('item_id, boxes, quantity, movement')
         .eq('store_id', store.id).eq('entry_date', activeDate),
+      supabase.from('br_bulk_tubs')
+        .select('*')
+        .eq('store_id', store.id)
+        .or(`status.in.(sealed,open),opened_date.eq.${activeDate}`)
+        .order('received_date', { ascending: true })
+        .order('created_at', { ascending: true }),
     ]);
+    setBulkTubs((tubRows || []) as unknown as BulkTub[]);
     const inwardMap: Record<string, { boxes: number; grams: number }> = {};
     (inwardRows || []).forEach(d => {
       if (d.movement === 'out') return;
@@ -159,6 +182,162 @@ export function BRCount() {
 
   const cur = entries[session];
 
+  // Group tracked bulk tubs by item_id
+  const sealedTubsByItem: Record<string, BulkTub[]> = {};
+  const openTubByItem: Record<string, BulkTub> = {};
+  const todayOpenedByItem: Record<string, BulkTub[]> = {};
+  for (const t of bulkTubs) {
+    if (t.status === 'sealed') {
+      if (!sealedTubsByItem[t.item_id]) sealedTubsByItem[t.item_id] = [];
+      sealedTubsByItem[t.item_id].push(t);
+    }
+    if (t.status === 'open') {
+      openTubByItem[t.item_id] = t;
+    }
+    if (t.opened_date === today && (t.status === 'open' || t.status === 'finished')) {
+      if (!todayOpenedByItem[t.item_id]) todayOpenedByItem[t.item_id] = [];
+      todayOpenedByItem[t.item_id].push(t);
+    }
+  }
+
+  const getSealedTubsForFlavour = (f: Flavour): BulkTub[] | undefined => {
+    if (isRollCakeItem(f.name, f.item_categories.name)) return undefined;
+    return sealedTubsByItem[f.id] || [];
+  };
+
+  const openBulkDialog = (f: Flavour) => {
+    const sealed = sealedTubsByItem[f.id] || [];
+    setOpenBulkModal({
+      flavour: f,
+      selectedTubId: sealed.length > 0 ? sealed[0].id : 'legacy',
+      mode: 'fresh',
+    });
+  };
+
+  const confirmOpenBulk = async () => {
+    if (!store || !openBulkModal) return;
+    const currentStaff = staffRef.current;
+    if (!currentStaff) {
+      showToast('Select who is weighing at the top first', 'error');
+      return;
+    }
+    const { flavour, selectedTubId, mode } = openBulkModal;
+    setSavingBulkAction(true);
+    try {
+      const { data: { user } } = await supabase.auth.getUser();
+      if (!user) throw new Error('Session expired. Please log in again.');
+
+      const nowIso = new Date().toISOString();
+      const selectedTub = (sealedTubsByItem[flavour.id] || []).find(t => t.id === selectedTubId) || null;
+      const tubLabel = selectedTub ? `${Math.round(selectedTub.gross_grams)}g bulk` : 'Old Stock bulk (2250g)';
+
+      // 1. If Box Transfer, auto-log 30 g wastage
+      let wastageLogId: string | null = null;
+      if (mode === 'transfer') {
+        const { data: wData, error: wErr } = await supabase
+          .from('daily_wastage_log')
+          .insert({
+            store_id: store.id,
+            item_id: flavour.id,
+            entry_date: today,
+            quantity_wasted: BOX_TRANSFER_WASTAGE_GRAMS,
+            reason: 'box_transfer',
+            reason_notes: `Box transfer → ${tubLabel}`,
+            staff_member_id: currentStaff,
+            submitted_by_profile_id: user.id,
+          })
+          .select('id')
+          .single();
+        if (wErr) throw wErr;
+        wastageLogId = wData?.id ?? null;
+      }
+
+      // 2. Mark previous open tub (if any) as finished
+      const prevOpen = openTubByItem[flavour.id];
+      if (prevOpen) {
+        const { error: finErr } = await supabase
+          .from('br_bulk_tubs')
+          .update({ status: 'finished', finished_at: nowIso, updated_at: nowIso })
+          .eq('id', prevOpen.id);
+        if (finErr) throw finErr;
+      }
+
+      // 3. Mark selected sealed tub as open (if tracked)
+      if (selectedTub) {
+        const { error: opErr } = await supabase
+          .from('br_bulk_tubs')
+          .update({
+            status: 'open',
+            opened_date: today,
+            opened_at: nowIso,
+            opened_mode: mode,
+            opened_by_staff_id: currentStaff,
+            opened_by_profile_id: user.id,
+            wastage_log_id: wastageLogId,
+            updated_at: nowIso,
+          })
+          .eq('id', selectedTub.id);
+        if (opErr) throw opErr;
+      }
+
+      // Update local state immediately
+      const remainingSealed = (sealedTubsByItem[flavour.id] || []).filter(t => t.id !== selectedTub?.id);
+      setOpenBulkModal(null);
+      showToast(
+        mode === 'transfer'
+          ? `Opened ${flavour.name} (${tubLabel}) · Box Transfer (${BOX_TRANSFER_WASTAGE_GRAMS}g wastage logged)`
+          : `Opened ${flavour.name} (${tubLabel}) · Fresh Open`,
+        'success'
+      );
+
+      // Refresh tubs and re-sync saved count if already entered in this session
+      const existingEntry = cur[flavour.id];
+      if (existingEntry && !boxEntryEmpty(existingEntry) && Number(existingEntry.unopened) > remainingSealed.length && selectedTub) {
+        const decremented: BoxEntry = { ...existingEntry, unopened: String(Math.max(0, Number(existingEntry.unopened) - 1)) };
+        setEntries(x => ({ ...x, [session]: { ...x[session], [flavour.id]: decremented } }));
+      }
+      await load();
+    } catch (err) {
+      const m = err instanceof Error ? err.message : 'Could not mark bulk opened.';
+      showToast(m, 'error');
+    } finally {
+      setSavingBulkAction(false);
+    }
+  };
+
+  const undoTodayOpen = async (flavour: Flavour, tub: BulkTub) => {
+    if (!store) return;
+    setSavingBulkAction(true);
+    try {
+      const nowIso = new Date().toISOString();
+      if (tub.wastage_log_id) {
+        await supabase.from('daily_wastage_log').delete().eq('id', tub.wastage_log_id);
+      }
+      const { error } = await supabase
+        .from('br_bulk_tubs')
+        .update({
+          status: 'sealed',
+          opened_date: null,
+          opened_at: null,
+          opened_mode: null,
+          opened_by_staff_id: null,
+          opened_by_profile_id: null,
+          wastage_log_id: null,
+          finished_at: null,
+          updated_at: nowIso,
+        })
+        .eq('id', tub.id);
+      if (error) throw error;
+      showToast(`Undid opening of ${flavour.name} (${Math.round(tub.gross_grams)}g)`, 'success');
+      await load();
+    } catch (err) {
+      const m = err instanceof Error ? err.message : 'Could not undo.';
+      showToast(m, 'error');
+    } finally {
+      setSavingBulkAction(false);
+    }
+  };
+
   // Auto-save a single item to Supabase as soon as entered or on blur (or delete if cleared)
   const autoSaveItem = async (f: Flavour, entryOverride?: BoxEntry, isExplicitBlur = false, tempOverride?: string) => {
     if (!store) return;
@@ -202,7 +381,7 @@ export function BRCount() {
       return;
     }
 
-    const r = boxNet(f, b, { allowIntegerKg: isExplicitBlur });
+    const r = boxNet(f, b, { allowIntegerKg: isExplicitBlur, sealedTubs: getSealedTubsForFlavour(f) });
     if (r.error || r.grams === null) {
       if (r.error && isExplicitBlur) showToast(r.error, 'error');
       return;
@@ -219,6 +398,7 @@ export function BRCount() {
         count_date: today,
         session,
         unopened_boxes: Number(b.unopened) || 0,
+        sealed_grams: r.sealedGrams ?? 0,
         open_box_gross: r.grossGrams ?? (Number(b.openGross) || 0),
         grams: r.grams ?? 0,
         temperature_c: tempNum,
@@ -280,13 +460,14 @@ export function BRCount() {
     }
     const rows = [];
     for (const f of flavours) {
-      const r = boxNet(f, cur[f.id]);
+      const r = boxNet(f, cur[f.id], { sealedTubs: getSealedTubsForFlavour(f) });
       if (r.error) { showToast(r.error, 'error'); return; }
       const tempStr = temps[session][f.id] ?? '';
       const tempNum = tempStr.trim() !== '' && !isNaN(Number(tempStr)) ? Number(tempStr) : null;
       rows.push({
         store_id: store.id, item_id: f.id, count_date: today, session,
         unopened_boxes: Number(cur[f.id].unopened) || 0,
+        sealed_grams: r.sealedGrams ?? 0,
         open_box_gross: r.grossGrams ?? (Number(cur[f.id].openGross) || 0),
         grams: r.grams ?? 0,
         temperature_c: tempNum,
@@ -334,6 +515,7 @@ export function BRCount() {
         count_date: today,
         session,
         unopened_boxes: 0,
+        sealed_grams: 0,
         open_box_gross: 0,
         grams: 0,
         staff_member_id: currentStaff,
@@ -368,7 +550,7 @@ export function BRCount() {
   const total = flavours.reduce((t, f) => {
     const e = cur[f.id];
     if (!e || boxEntryEmpty(e)) return t;
-    const r = boxNet(f, e);
+    const r = boxNet(f, e, { sealedTubs: getSealedTubsForFlavour(f) });
     return t + (r.grams || 0);
   }, 0);
 
@@ -379,7 +561,7 @@ export function BRCount() {
       const b = cur[f.id];
       const prevB = lastNightBoxes[f.id];
       if (!b || boxEntryEmpty(b) || !prevB) continue;
-      const r = boxNet(f, b);
+      const r = boxNet(f, b, { sealedTubs: getSealedTubsForFlavour(f) });
       if (r.error || r.grams === null) continue;
       const prevUnopened = Number(prevB.unopened) || 0;
       const currUnopened = Number(b.unopened) || 0;
@@ -449,8 +631,8 @@ export function BRCount() {
 
       <p className={styles.statusText} style={{ marginBottom: '1rem' }}>
         For each flavour: <strong>Box 1</strong> = how many <strong>packed (sealed) boxes</strong>. <strong>Box 2</strong> = put the <strong>open box / tray</strong> on the scale and type
-        exactly what it shows — <strong>with the box or tray</strong>. The app auto-subtracts {EMPTY_BOX_GRAMS} g for ice cream boxes (1 packed = {FULL_BOX_GRAMS} g) and 310 g for roll cake trays (1 packed = 900 g; Iranian Pista Kulfi = 637 g).
-        No open box/tray? Leave Box 2 blank. Nothing at all? Enter 0.
+        exactly what it shows — <strong>with the box or tray</strong>. The app auto-subtracts {EMPTY_BOX_GRAMS} g for ice cream boxes (uses each box&apos;s actual weighed weight; legacy unmarked = {FULL_BOX_GRAMS} g) and 310 g for roll cake trays (900 g; Iranian = 637 g).
+        Opening a new ice cream bulk? Tap <strong>Open Bulk</strong> on the flavour card (Box Transfer auto-logs {BOX_TRANSFER_WASTAGE_GRAMS} g wastage).
       </p>
 
       <div className={styles.controls} style={{ display: 'flex', gap: '0.75rem', flexWrap: 'wrap' }}>
@@ -570,17 +752,25 @@ export function BRCount() {
             <div className={styles.itemGrid}>
               {shown.filter(f => f.item_categories.name === rg).map(f => {
                 const b = cur[f.id] || EMPTY;
-                const r = boxEntryEmpty(b) ? null : boxNet(f, b);
+                const isRC = isRollCakeItem(f.name, f.item_categories.name);
+                const sealedTubs = isRC ? [] : (sealedTubsByItem[f.id] || []);
+                const openTub = isRC ? undefined : openTubByItem[f.id];
+                const openedToday = isRC ? [] : (todayOpenedByItem[f.id] || []);
+                const r = boxEntryEmpty(b) ? null : boxNet(f, b, { sealedTubs: isRC ? undefined : sealedTubs });
                 const isItemSaved = saved[session].has(f.id);
                 const isItemSaving = savingId === f.id;
                 const warn = openingWarnings[f.id];
+                const enteredUnopened = b.unopened.trim() === '' ? null : Number(b.unopened);
+                const unloggedOpenCount = !isRC && enteredUnopened !== null && sealedTubs.length > enteredUnopened
+                  ? sealedTubs.length - enteredUnopened
+                  : 0;
                 return (
                   <div
                     key={f.id}
                     className={styles.itemRow}
                     style={warn ? { border: '1px solid rgba(239, 68, 68, 0.55)', background: 'rgba(239, 68, 68, 0.05)' } : undefined}
                   >
-                    <div className={styles.itemInfo}>
+                    <div className={styles.itemInfo} style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '0.5rem', flexWrap: 'wrap', width: '100%' }}>
                       <span className={styles.itemName}>
                         {f.name}
                         {isItemSaving ? (
@@ -589,7 +779,57 @@ export function BRCount() {
                           <span style={{ fontSize: '0.75rem', color: 'var(--success)', marginLeft: '0.5rem' }}>✓ auto-saved</span>
                         ) : null}
                       </span>
+                      {!isRC && (sealedTubs.length > 0 || (enteredUnopened !== null && enteredUnopened > 0)) && (
+                        <button
+                          type="button"
+                          onClick={() => openBulkDialog(f)}
+                          style={{
+                            fontSize: '0.76rem',
+                            padding: '0.28rem 0.65rem',
+                            borderRadius: '6px',
+                            border: '1px solid rgba(95,107,255,0.45)',
+                            background: 'rgba(95,107,255,0.14)',
+                            color: '#c7ceff',
+                            fontWeight: 600,
+                            cursor: 'pointer',
+                            whiteSpace: 'nowrap',
+                          }}
+                        >
+                          📦 Open / Transfer Bulk
+                        </button>
+                      )}
                     </div>
+                    {!isRC && (sealedTubs.length > 0 || openTub || openedToday.length > 0) && (
+                      <div style={{ display: 'flex', gap: '0.45rem', flexWrap: 'wrap', fontSize: '0.75rem', color: 'var(--text-secondary)', marginTop: '-0.15rem' }}>
+                        {sealedTubs.length > 0 && (
+                          <span>
+                            ❄️ Freezer ({sealedTubs.length}):{' '}
+                            <strong style={{ color: 'var(--text-primary)' }}>
+                              {sealedTubs.map(t => `${Math.round(t.gross_grams)}g`).join(' · ')}
+                            </strong>
+                          </span>
+                        )}
+                        {openTub && (
+                          <span style={{ color: '#93c5fd' }}>
+                            🍨 Display: <strong>{Math.round(openTub.gross_grams)}g</strong>
+                            {openTub.opened_mode === 'transfer' ? ' (Transfer)' : ''}
+                          </span>
+                        )}
+                        {openedToday.map(t => (
+                          <span key={t.id} style={{ color: '#69f0ae', display: 'inline-flex', alignItems: 'center', gap: '0.3rem' }}>
+                            ✓ Opened {Math.round(t.gross_grams)}g today{t.opened_mode === 'transfer' ? ` (Transfer · ${BOX_TRANSFER_WASTAGE_GRAMS}g waste)` : ''}
+                            <button
+                              type="button"
+                              onClick={() => undoTodayOpen(f, t)}
+                              disabled={savingBulkAction}
+                              style={{ background: 'transparent', border: 'none', color: '#fca5a5', textDecoration: 'underline', cursor: 'pointer', fontSize: '0.73rem', padding: 0 }}
+                            >
+                              Undo
+                            </button>
+                          </span>
+                        ))}
+                      </div>
+                    )}
                     <div style={{ display: 'flex', gap: '0.75rem', flexWrap: 'wrap' }}>
                       <label style={{ display: 'flex', flexDirection: 'column', gap: '0.25rem', fontSize: '0.75rem', color: 'var(--text-secondary)', flex: '1 1 95px', minWidth: 95, maxWidth: 130 }}>
                         Packed boxes
@@ -628,6 +868,20 @@ export function BRCount() {
                       {r?.error || (r ? `= ${grams(r.grams)}` : '')}
                       {session === 'opening' && lastNight[f.id] !== undefined && !r?.error ? `${r ? ' · ' : ''}last night ${grams(lastNight[f.id])}${lastNightBoxes[f.id] ? ` (${Number(lastNightBoxes[f.id].unopened) || 0} packed)` : ''}` : ''}
                     </div>
+                    {unloggedOpenCount > 0 && (
+                      <div style={{ marginTop: '0.35rem', padding: '0.45rem 0.65rem', borderRadius: '6px', background: 'rgba(245, 158, 11, 0.12)', border: '1px solid rgba(245, 158, 11, 0.4)', fontSize: '0.8rem', color: '#fcd34d', display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '0.5rem', flexWrap: 'wrap' }}>
+                        <span>
+                          📦 Freezer has {sealedTubs.length} tracked box{sealedTubs.length > 1 ? 'es' : ''} ({sealedTubs.map(t => `${Math.round(t.gross_grams)}g`).join(', ')}) but you entered {enteredUnopened} — mark which box was opened!
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => openBulkDialog(f)}
+                          style={{ background: 'rgba(245,158,11,0.22)', border: '1px solid rgba(245,158,11,0.5)', color: '#fff', borderRadius: '5px', padding: '0.2rem 0.55rem', fontWeight: 600, cursor: 'pointer', fontSize: '0.76rem', whiteSpace: 'nowrap' }}
+                        >
+                          Mark Opened →
+                        </button>
+                      </div>
+                    )}
                     {warn && (
                       <div style={{ marginTop: '0.35rem', padding: '0.45rem 0.65rem', borderRadius: '6px', background: 'rgba(239, 68, 68, 0.12)', border: '1px solid rgba(239, 68, 68, 0.35)', fontSize: '0.8rem', color: '#fca5a5', display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '0.5rem', flexWrap: 'wrap' }}>
                         <span>⚠️ {warn.message}</span>
@@ -652,6 +906,139 @@ export function BRCount() {
           </button>
         </div>
       )}
+      {openBulkModal && (
+        <div style={{
+          position: 'fixed', inset: 0, background: 'rgba(0,0,0,0.72)', backdropFilter: 'blur(3px)',
+          display: 'flex', alignItems: 'center', justifyContent: 'center', zIndex: 1000, padding: '1rem',
+        }}>
+          <div style={{
+            background: 'var(--bg-card, #1a1a24)', border: '1px solid var(--border-color)',
+            borderRadius: '12px', maxWidth: '460px', width: '100%', padding: '1.5rem',
+            boxShadow: '0 8px 32px rgba(0,0,0,0.5)',
+          }}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', marginBottom: '1rem' }}>
+              <div>
+                <h3 style={{ margin: 0, fontSize: '1.15rem' }}>📦 Open / Transfer Bulk</h3>
+                <div style={{ fontSize: '0.92rem', color: 'var(--accent-primary)', fontWeight: 600, marginTop: '0.2rem' }}>
+                  {openBulkModal.flavour.name}
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setOpenBulkModal(null)}
+                style={{ background: 'transparent', border: 'none', color: 'var(--text-secondary)', fontSize: '1.2rem', cursor: 'pointer' }}
+              >
+                ✕
+              </button>
+            </div>
+
+            {/* Step 1: Select which sealed box */}
+            <div style={{ marginBottom: '1rem' }}>
+              <div style={{ fontSize: '0.82rem', color: 'var(--text-secondary)', marginBottom: '0.45rem', fontWeight: 600 }}>
+                1. Which sealed box did you open? (match weight written on box)
+              </div>
+              <div style={{ display: 'flex', flexDirection: 'column', gap: '0.45rem' }}>
+                {(sealedTubsByItem[openBulkModal.flavour.id] || []).map(t => {
+                  const active = openBulkModal.selectedTubId === t.id;
+                  return (
+                    <button
+                      key={t.id}
+                      type="button"
+                      onClick={() => setOpenBulkModal({ ...openBulkModal, selectedTubId: t.id })}
+                      style={{
+                        textAlign: 'left', padding: '0.65rem 0.85rem', borderRadius: '8px', cursor: 'pointer',
+                        border: active ? '2px solid var(--accent-primary)' : '1px solid var(--border-color)',
+                        background: active ? 'rgba(95,107,255,0.16)' : 'var(--bg-secondary)',
+                        color: 'var(--text-primary)', display: 'flex', justifyContent: 'space-between', alignItems: 'center',
+                      }}
+                    >
+                      <span>
+                        <strong style={{ fontSize: '1rem' }}>{Math.round(t.gross_grams)} g</strong>
+                        <span style={{ fontSize: '0.78rem', color: 'var(--text-secondary)', marginLeft: '0.5rem' }}>
+                          (net {Math.round(t.net_grams)} g)
+                        </span>
+                      </span>
+                      <span style={{ fontSize: '0.75rem', color: 'var(--text-secondary)' }}>
+                        {t.source === 'audit_baseline' ? 'Audit Stock' : `Rcvd ${t.received_date}`}
+                      </span>
+                    </button>
+                  );
+                })}
+                <button
+                  type="button"
+                  onClick={() => setOpenBulkModal({ ...openBulkModal, selectedTubId: 'legacy' })}
+                  style={{
+                    textAlign: 'left', padding: '0.55rem 0.85rem', borderRadius: '8px', cursor: 'pointer',
+                    border: openBulkModal.selectedTubId === 'legacy' ? '2px solid var(--accent-primary)' : '1px solid var(--border-color)',
+                    background: openBulkModal.selectedTubId === 'legacy' ? 'rgba(95,107,255,0.16)' : 'var(--bg-secondary)',
+                    color: 'var(--text-secondary)', fontSize: '0.82rem',
+                  }}
+                >
+                  Old unmarked box (fallback {FULL_BOX_GRAMS} g net)
+                </button>
+              </div>
+            </div>
+
+            {/* Step 2: Fresh Open vs Box Transfer */}
+            <div style={{ marginBottom: '1.25rem' }}>
+              <div style={{ fontSize: '0.82rem', color: 'var(--text-secondary)', marginBottom: '0.45rem', fontWeight: 600 }}>
+                2. How was it opened?
+              </div>
+              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '0.5rem' }}>
+                <button
+                  type="button"
+                  onClick={() => setOpenBulkModal({ ...openBulkModal, mode: 'fresh' })}
+                  style={{
+                    padding: '0.7rem', borderRadius: '8px', cursor: 'pointer', textAlign: 'left',
+                    border: openBulkModal.mode === 'fresh' ? '2px solid #00c853' : '1px solid var(--border-color)',
+                    background: openBulkModal.mode === 'fresh' ? 'rgba(0,200,83,0.14)' : 'var(--bg-secondary)',
+                    color: 'var(--text-primary)',
+                  }}
+                >
+                  <div style={{ fontWeight: 700, fontSize: '0.88rem' }}>🆕 Fresh Open</div>
+                  <div style={{ fontSize: '0.74rem', color: 'var(--text-secondary)', marginTop: '0.2rem' }}>
+                    Old box finished empty (0 g wastage)
+                  </div>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setOpenBulkModal({ ...openBulkModal, mode: 'transfer' })}
+                  style={{
+                    padding: '0.7rem', borderRadius: '8px', cursor: 'pointer', textAlign: 'left',
+                    border: openBulkModal.mode === 'transfer' ? '2px solid #f59e0b' : '1px solid var(--border-color)',
+                    background: openBulkModal.mode === 'transfer' ? 'rgba(245,158,11,0.14)' : 'var(--bg-secondary)',
+                    color: 'var(--text-primary)',
+                  }}
+                >
+                  <div style={{ fontWeight: 700, fontSize: '0.88rem' }}>🔄 Box Transfer</div>
+                  <div style={{ fontSize: '0.74rem', color: 'var(--text-secondary)', marginTop: '0.2rem' }}>
+                    Leftover moved to new box (+{BOX_TRANSFER_WASTAGE_GRAMS} g wastage)
+                  </div>
+                </button>
+              </div>
+            </div>
+
+            <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '0.6rem' }}>
+              <button
+                type="button"
+                onClick={() => setOpenBulkModal(null)}
+                style={{ padding: '0.55rem 1.1rem', borderRadius: '8px', background: 'var(--bg-secondary)', border: '1px solid var(--border-color)', color: 'var(--text-primary)', fontWeight: 600, cursor: 'pointer' }}
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={confirmOpenBulk}
+                disabled={savingBulkAction}
+                style={{ padding: '0.55rem 1.25rem', borderRadius: '8px', background: 'var(--accent-primary)', border: 'none', color: '#fff', fontWeight: 600, cursor: 'pointer' }}
+              >
+                {savingBulkAction ? 'Saving…' : openBulkModal.mode === 'transfer' ? `Confirm Transfer (+${BOX_TRANSFER_WASTAGE_GRAMS}g waste)` : 'Confirm Fresh Open'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
       {toast && <div className={`${styles.toast} ${styles[toast.type]}`}>{toast.message}</div>}
     </div>
   );

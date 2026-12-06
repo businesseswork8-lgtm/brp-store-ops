@@ -4,7 +4,7 @@ import React, { useCallback, useEffect, useState } from 'react';
 import { createClient } from '@/lib/supabase/client';
 import { istDate, addDays } from '@/lib/dates';
 import { BR_BRAND_ID, BRSalesLine } from '@/lib/br';
-import { EMPTY_BOX_GRAMS, FULL_BOX_GRAMS } from '@/lib/icecream';
+import { BOX_TRANSFER_WASTAGE_GRAMS, EMPTY_BOX_GRAMS, FULL_BOX_GRAMS } from '@/lib/icecream';
 import styles from './flavours.module.css';
 
 type Size = {
@@ -176,9 +176,9 @@ export function BRSettings({ canEdit, flavours, part, onChanged, currentTares }:
       </div>
 
       <div className={styles.card}>
-        <h2 className={styles.tierTitle}>Bulk box <span className={styles.count}>fixed for every flavour</span></h2>
+        <h2 className={styles.tierTitle}>Bulk box <span className={styles.count}>weighed individually on arrival</span></h2>
         <p className={styles.subtitle} style={{ marginTop: 0 }}>
-          1 packed box = {FULL_BOX_GRAMS} g of ice cream (ice cream and gelato). Empty box = {EMPTY_BOX_GRAMS} g — taken off the open box weight automatically.
+          Incoming ice cream &amp; gelato bulks are weighed individually on the scale (standard reference / legacy fallback = {FULL_BOX_GRAMS} g). Empty box = {EMPTY_BOX_GRAMS} g — auto-deducted from machine weight. Box transfers auto-log {BOX_TRANSFER_WASTAGE_GRAMS} g wastage.
         </p>
       </div>
       </>}

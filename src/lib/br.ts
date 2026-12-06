@@ -184,7 +184,7 @@ export async function repairLateNightBRCounts(supabase: any, storeId: string): P
     const cutoffDate = addDays(businessDate(), -5);
     const { data: rows } = await supabase
       .from('br_flavour_counts')
-      .select('id, store_id, item_id, count_date, session, unopened_boxes, open_box_gross, grams, staff_member_id, submitted_by_profile_id, created_at, updated_at')
+      .select('id, store_id, item_id, count_date, session, unopened_boxes, sealed_grams, open_box_gross, grams, staff_member_id, submitted_by_profile_id, created_at, updated_at')
       .eq('store_id', storeId)
       .gte('count_date', cutoffDate);
 
@@ -192,7 +192,7 @@ export async function repairLateNightBRCounts(supabase: any, storeId: string): P
 
     type CountRow = {
       id: string; store_id: string; item_id: string; count_date: string; session: Session;
-      unopened_boxes: number; open_box_gross: number; grams: number;
+      unopened_boxes: number; sealed_grams?: number | null; open_box_gross: number; grams: number;
       staff_member_id: string | null; submitted_by_profile_id: string | null;
       created_at: string; updated_at: string;
     };
@@ -227,6 +227,7 @@ export async function repairLateNightBRCounts(supabase: any, storeId: string): P
           count_date: trueShiftDate,
           session: 'closing',
           unopened_boxes: Number(r.unopened_boxes) || 0,
+          sealed_grams: r.sealed_grams ?? null,
           open_box_gross: Number(r.open_box_gross) || 0,
           grams: Number(r.grams) || 0,
           staff_member_id: r.staff_member_id,
@@ -245,6 +246,7 @@ export async function repairLateNightBRCounts(supabase: any, storeId: string): P
             count_date: r.count_date,
             session: 'closing',
             unopened_boxes: Number(nextOpening.unopened_boxes) || 0,
+            sealed_grams: nextOpening.sealed_grams ?? null,
             open_box_gross: Number(nextOpening.open_box_gross) || 0,
             grams: Number(nextOpening.grams) || 0,
             staff_member_id: nextOpening.staff_member_id || r.staff_member_id,

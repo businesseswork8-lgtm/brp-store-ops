@@ -2,7 +2,7 @@ export type UserRole = 'super_admin' | 'admin' | 'store'
 
 export type TallyType = 'morning' | 'evening'
 
-export type WastageReason = 'spilled' | 'expired' | 'dropped' | 'burnt' | 'other'
+export type WastageReason = 'spilled' | 'expired' | 'dropped' | 'burnt' | 'box_transfer' | 'other'
 
 export type UOM = 'grams' | 'ml' | 'pieces'
 
@@ -284,5 +284,6 @@ export const WASTAGE_REASONS: { value: WastageReason; label: string }[] = [
   { value: 'expired', label: 'Expired' },
   { value: 'dropped', label: 'Dropped' },
   { value: 'burnt', label: 'Burnt' },
+  { value: 'box_transfer', label: 'Box Transfer (30g)' },
   { value: 'other', label: 'Other' },
 ]

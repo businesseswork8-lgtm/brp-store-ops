@@ -19,7 +19,14 @@ import {
   signedGrams,
   toReportRows,
 } from '@/lib/br';
-import { EMPTY_BOX_GRAMS, FULL_BOX_GRAMS } from '@/lib/icecream';
+import {
+  BOX_TRANSFER_WASTAGE_GRAMS,
+  BulkTub,
+  computeSealedGrams,
+  EMPTY_BOX_GRAMS,
+  FULL_BOX_GRAMS,
+  MAX_OPEN_BOX_GROSS_GRAMS,
+} from '@/lib/icecream';
 import styles from '../super-admin.module.css';
 
 const fmtDate = (ymd: string) =>
@@ -187,6 +194,7 @@ export function BRReport() {
   const [unmatched, setUnmatched] = useState(0);
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
+  const [bulkTubs, setBulkTubs] = useState<BulkTub[]>([]);
   const [onlyProblems, setOnlyProblems] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
   const [invSearch, setInvSearch] = useState('');
@@ -381,7 +389,10 @@ export function BRReport() {
       const tareGrams = isRollCake ? 310 : EMPTY_BOX_GRAMS;
       const fullBoxGrams = isRollCake ? (isIranian ? 637 : 900) : FULL_BOX_GRAMS;
       const openNet = gross > 0 ? Math.max(0, gross - tareGrams) : 0;
-      const computedGrams = unopened * fullBoxGrams + openNet;
+      const sealedForItem = isRollCake
+        ? unopened * fullBoxGrams
+        : computeSealedGrams(unopened, bulkTubs.filter(t => t.item_id === editModal.item_id && t.status === 'sealed'), fullBoxGrams).sealedGrams;
+      const computedGrams = sealedForItem + openNet;
 
       const { error } = await supabase.from('br_flavour_counts').upsert({
         store_id: store.id,
@@ -389,6 +400,7 @@ export function BRReport() {
         count_date: editModal.count_date,
         session: editModal.session,
         unopened_boxes: unopened,
+        sealed_grams: sealedForItem,
         open_box_gross: gross,
         grams: computedGrams,
         ...(editModal.staff_member_id ? { staff_member_id: editModal.staff_member_id } : {}),
@@ -414,6 +426,14 @@ export function BRReport() {
 
     try {
       await repairLateNightBRCounts(supabase, store.id);
+
+      const { data: allTubRows } = await supabase
+        .from('br_bulk_tubs')
+        .select('*')
+        .eq('store_id', store.id)
+        .order('received_date', { ascending: true })
+        .limit(5000);
+      setBulkTubs((allTubRows || []) as unknown as BulkTub[]);
 
       if (period === '1d') {
         // SINGLE DAY RECONCILIATION
@@ -986,7 +1006,27 @@ export function BRReport() {
         <div>
           <h1 className={styles.title}>🍨 Ice Cream Stock Report — {store?.name}</h1>
           <p className={styles.subtitle}>
-            1 packed box = {FULL_BOX_GRAMS} g · Empty box tare = {EMPTY_BOX_GRAMS} g (auto-deducted).
+            Actual weighed bulks (auto-deducts {EMPTY_BOX_GRAMS} g empty box; legacy fallback = {FULL_BOX_GRAMS} g; Box Transfer = {BOX_TRANSFER_WASTAGE_GRAMS} g wastage).
+            {(() => {
+              const rcvdTubs = bulkTubs.filter(t => t.source !== 'audit_baseline' && t.received_date >= activeFrom && t.received_date <= activeTo);
+              const fillDiff = rcvdTubs.reduce((s, t) => s + Number(t.fill_variance_grams || 0), 0);
+              const transfers = bulkTubs.filter(t => t.opened_mode === 'transfer' && t.opened_date && t.opened_date >= activeFrom && t.opened_date <= activeTo);
+              if (!rcvdTubs.length && !transfers.length) return null;
+              return (
+                <span style={{ display: 'block', marginTop: '0.25rem', fontSize: '0.82rem' }}>
+                  {rcvdTubs.length > 0 && (
+                    <span style={{ color: fillDiff >= 0 ? '#69f0ae' : '#ff8a80', marginRight: '0.9rem', fontWeight: 600 }}>
+                      📦 Warehouse Fill ({rcvdTubs.length} weighed bulk{rcvdTubs.length > 1 ? 's' : ''}): {fillDiff >= 0 ? '+' : ''}{Math.round(fillDiff)} g vs std
+                    </span>
+                  )}
+                  {transfers.length > 0 && (
+                    <span style={{ color: '#fcd34d', fontWeight: 600 }}>
+                      🔄 Box Transfers: {transfers.length} ({transfers.length * BOX_TRANSFER_WASTAGE_GRAMS} g wastage logged)
+                    </span>
+                  )}
+                </span>
+              );
+            })()}
           </p>
         </div>
         <div style={{ display: 'flex', gap: '0.5rem', flexWrap: 'wrap' }}>
@@ -1957,7 +1997,7 @@ export function BRReport() {
                 <thead>
                   <tr>
                     <th className={styles.stickyCol}>Flavour</th>
-                    <th className={styles.alignRight}>Packed Boxes ({FULL_BOX_GRAMS}g)</th>
+                    <th className={styles.alignRight}>Packed Boxes (Actual)</th>
                     <th className={styles.alignRight}>Scale Gross</th>
                     <th className={styles.alignRight}>Open Box Net</th>
                     <th className={styles.alignRight}>Total Stock (g)</th>
@@ -1975,7 +2015,18 @@ export function BRReport() {
                           {i.name}
                           <div style={{ fontSize: '0.72rem', color: 'var(--text-secondary)' }}>{i.range_name}</div>
                         </td>
-                        <td className={styles.alignRight}>{i.unopened_boxes ? `${i.unopened_boxes} box${i.unopened_boxes > 1 ? 'es' : ''}` : '0'}</td>
+                        <td className={styles.alignRight}>
+                          {i.unopened_boxes ? `${i.unopened_boxes} box${i.unopened_boxes > 1 ? 'es' : ''}` : '0'}
+                          {(() => {
+                            const sealedForRow = bulkTubs.filter(t => t.item_id === i.item_id && t.status === 'sealed');
+                            if (!sealedForRow.length) return null;
+                            return (
+                              <div style={{ fontSize: '0.72rem', color: '#9aa4ff' }}>
+                                {sealedForRow.map(t => `${Math.round(t.gross_grams)}g`).join(', ')}
+                              </div>
+                            );
+                          })()}
+                        </td>
                         <td className={styles.alignRight}>{i.open_box_gross ? `${i.open_box_gross.toLocaleString('en-IN')} g` : '—'}</td>
                         <td className={styles.alignRight}>{openNet > 0 ? `${openNet.toLocaleString('en-IN')} g` : '—'}</td>
                         <td className={styles.alignRight} style={{ fontWeight: 700, color: i.net_grams > 0 ? 'var(--text-primary)' : 'var(--text-secondary)' }}>
@@ -2011,7 +2062,7 @@ export function BRReport() {
         const isIr = editModal.flavour.toLowerCase().includes('iranian');
         const fullBoxG = isRC ? (isIr ? 637 : 900) : FULL_BOX_GRAMS;
         const tareG = isRC ? 310 : EMPTY_BOX_GRAMS;
-        const maxGross = Math.max(2500, fullBoxG + tareG + 250);
+        const maxGross = Math.max(MAX_OPEN_BOX_GROSS_GRAMS, fullBoxG + tareG + 500);
         return (
         <div style={{
           position: 'fixed', inset: 0, background: 'rgba(0,0,0,0.6)', display: 'flex', alignItems: 'center', justifyContent: 'center', zIndex: 999

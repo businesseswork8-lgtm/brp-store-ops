@@ -221,7 +221,7 @@ export default function FlavoursPage({ initialTab }: { initialTab?: Tab }) {
         <div>
           <h1 className={styles.title}>Ice Cream Setup</h1>
           <p className={styles.subtitle}>
-            {activeCount} flavours weighed at opening and closing. Stock is in grams: packed boxes × {FULL_BOX_GRAMS} g + open box on the scale − {EMPTY_BOX_GRAMS} g.
+            {activeCount} flavours weighed at opening and closing. Stock is in grams: actual weighed sealed bulks (fallback {FULL_BOX_GRAMS} g) + open box on scale − {EMPTY_BOX_GRAMS} g.
             Tasting allowance = % of POS sales (min 20 g/day for ice cream; 10 g when sold for Roll Cake) a flavour may be short before it shows as <strong>Over</strong>.
           </p>
         </div>
