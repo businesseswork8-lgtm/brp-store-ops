@@ -770,7 +770,7 @@ export function BRCount() {
                     className={styles.itemRow}
                     style={warn ? { border: '1px solid rgba(239, 68, 68, 0.55)', background: 'rgba(239, 68, 68, 0.05)' } : undefined}
                   >
-                    <div className={styles.itemInfo} style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '0.5rem', flexWrap: 'wrap', width: '100%' }}>
+                    <div className={styles.itemInfo} style={{ gap: '0.35rem' }}>
                       <span className={styles.itemName}>
                         {f.name}
                         {isItemSaving ? (
@@ -779,57 +779,60 @@ export function BRCount() {
                           <span style={{ fontSize: '0.75rem', color: 'var(--success)', marginLeft: '0.5rem' }}>✓ auto-saved</span>
                         ) : null}
                       </span>
-                      {!isRC && (sealedTubs.length > 0 || (enteredUnopened !== null && enteredUnopened > 0)) && (
-                        <button
-                          type="button"
-                          onClick={() => openBulkDialog(f)}
-                          style={{
-                            fontSize: '0.76rem',
-                            padding: '0.28rem 0.65rem',
-                            borderRadius: '6px',
-                            border: '1px solid rgba(95,107,255,0.45)',
-                            background: 'rgba(95,107,255,0.14)',
-                            color: '#c7ceff',
-                            fontWeight: 600,
-                            cursor: 'pointer',
-                            whiteSpace: 'nowrap',
-                          }}
-                        >
-                          📦 Open / Transfer Bulk
-                        </button>
-                      )}
-                    </div>
-                    {!isRC && (sealedTubs.length > 0 || openTub || openedToday.length > 0) && (
-                      <div style={{ display: 'flex', gap: '0.45rem', flexWrap: 'wrap', fontSize: '0.75rem', color: 'var(--text-secondary)', marginTop: '-0.15rem' }}>
-                        {sealedTubs.length > 0 && (
-                          <span>
-                            ❄️ Freezer ({sealedTubs.length}):{' '}
-                            <strong style={{ color: 'var(--text-primary)' }}>
-                              {sealedTubs.map(t => `${Math.round(t.gross_grams)}g`).join(' · ')}
-                            </strong>
-                          </span>
-                        )}
-                        {openTub && (
-                          <span style={{ color: '#93c5fd' }}>
-                            🍨 Display: <strong>{Math.round(openTub.gross_grams)}g</strong>
-                            {openTub.opened_mode === 'transfer' ? ' (Transfer)' : ''}
-                          </span>
-                        )}
-                        {openedToday.map(t => (
-                          <span key={t.id} style={{ color: '#69f0ae', display: 'inline-flex', alignItems: 'center', gap: '0.3rem' }}>
-                            ✓ Opened {Math.round(t.gross_grams)}g today{t.opened_mode === 'transfer' ? ` (Transfer · ${BOX_TRANSFER_WASTAGE_GRAMS}g waste)` : ''}
+                      {!isRC && (
+                        <div style={{ display: 'flex', flexDirection: 'column', gap: '0.3rem', marginTop: '0.1rem' }}>
+                          <div style={{ display: 'flex', alignItems: 'center', gap: '0.4rem', flexWrap: 'wrap' }}>
                             <button
                               type="button"
-                              onClick={() => undoTodayOpen(f, t)}
-                              disabled={savingBulkAction}
-                              style={{ background: 'transparent', border: 'none', color: '#fca5a5', textDecoration: 'underline', cursor: 'pointer', fontSize: '0.73rem', padding: 0 }}
+                              onClick={() => openBulkDialog(f)}
+                              style={{
+                                fontSize: '0.74rem',
+                                padding: '0.24rem 0.6rem',
+                                borderRadius: '6px',
+                                border: sealedTubs.length > 0 || (enteredUnopened !== null && enteredUnopened > 0)
+                                  ? '1px solid rgba(95,107,255,0.55)'
+                                  : '1px solid var(--border-color)',
+                                background: sealedTubs.length > 0 || (enteredUnopened !== null && enteredUnopened > 0)
+                                  ? 'rgba(95,107,255,0.16)'
+                                  : 'rgba(255,255,255,0.04)',
+                                color: sealedTubs.length > 0 || (enteredUnopened !== null && enteredUnopened > 0)
+                                  ? '#c7ceff'
+                                  : 'var(--text-secondary)',
+                                fontWeight: 600,
+                                cursor: 'pointer',
+                                whiteSpace: 'nowrap',
+                              }}
                             >
-                              Undo
+                              📦 Open / Transfer Bulk
                             </button>
-                          </span>
-                        ))}
-                      </div>
-                    )}
+                            {sealedTubs.length > 0 && (
+                              <span style={{ fontSize: '0.73rem', color: 'var(--text-secondary)' }}>
+                                ❄️ <strong style={{ color: 'var(--text-primary)' }}>{sealedTubs.map(t => `${Math.round(t.gross_grams)}g`).join(' · ')}</strong>
+                              </span>
+                            )}
+                          </div>
+                          {openTub && (
+                            <span style={{ fontSize: '0.73rem', color: '#93c5fd' }}>
+                              🍨 Display: <strong>{Math.round(openTub.gross_grams)}g</strong>
+                              {openTub.opened_mode === 'transfer' ? ' (Transfer)' : ''}
+                            </span>
+                          )}
+                          {openedToday.map(t => (
+                            <span key={t.id} style={{ fontSize: '0.73rem', color: '#69f0ae', display: 'inline-flex', alignItems: 'center', gap: '0.3rem', flexWrap: 'wrap' }}>
+                              ✓ Opened {Math.round(t.gross_grams)}g today{t.opened_mode === 'transfer' ? ` (Transfer · ${BOX_TRANSFER_WASTAGE_GRAMS}g waste)` : ''}
+                              <button
+                                type="button"
+                                onClick={() => undoTodayOpen(f, t)}
+                                disabled={savingBulkAction}
+                                style={{ background: 'transparent', border: 'none', color: '#fca5a5', textDecoration: 'underline', cursor: 'pointer', fontSize: '0.72rem', padding: 0 }}
+                              >
+                                Undo
+                              </button>
+                            </span>
+                          ))}
+                        </div>
+                      )}
+                    </div>
                     <div style={{ display: 'flex', gap: '0.75rem', flexWrap: 'wrap' }}>
                       <label style={{ display: 'flex', flexDirection: 'column', gap: '0.25rem', fontSize: '0.75rem', color: 'var(--text-secondary)', flex: '1 1 95px', minWidth: 95, maxWidth: 130 }}>
                         Packed boxes
@@ -869,7 +872,7 @@ export function BRCount() {
                       {session === 'opening' && lastNight[f.id] !== undefined && !r?.error ? `${r ? ' · ' : ''}last night ${grams(lastNight[f.id])}${lastNightBoxes[f.id] ? ` (${Number(lastNightBoxes[f.id].unopened) || 0} packed)` : ''}` : ''}
                     </div>
                     {unloggedOpenCount > 0 && (
-                      <div style={{ marginTop: '0.35rem', padding: '0.45rem 0.65rem', borderRadius: '6px', background: 'rgba(245, 158, 11, 0.12)', border: '1px solid rgba(245, 158, 11, 0.4)', fontSize: '0.8rem', color: '#fcd34d', display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '0.5rem', flexWrap: 'wrap' }}>
+                      <div style={{ gridColumn: '1 / -1', marginTop: '0.2rem', padding: '0.45rem 0.65rem', borderRadius: '6px', background: 'rgba(245, 158, 11, 0.12)', border: '1px solid rgba(245, 158, 11, 0.4)', fontSize: '0.8rem', color: '#fcd34d', display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '0.5rem', flexWrap: 'wrap' }}>
                         <span>
                           📦 Freezer has {sealedTubs.length} tracked box{sealedTubs.length > 1 ? 'es' : ''} ({sealedTubs.map(t => `${Math.round(t.gross_grams)}g`).join(', ')}) but you entered {enteredUnopened} — mark which box was opened!
                         </span>
@@ -883,7 +886,7 @@ export function BRCount() {
                       </div>
                     )}
                     {warn && (
-                      <div style={{ marginTop: '0.35rem', padding: '0.45rem 0.65rem', borderRadius: '6px', background: 'rgba(239, 68, 68, 0.12)', border: '1px solid rgba(239, 68, 68, 0.35)', fontSize: '0.8rem', color: '#fca5a5', display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '0.5rem', flexWrap: 'wrap' }}>
+                      <div style={{ gridColumn: '1 / -1', marginTop: '0.2rem', padding: '0.45rem 0.65rem', borderRadius: '6px', background: 'rgba(239, 68, 68, 0.12)', border: '1px solid rgba(239, 68, 68, 0.35)', fontSize: '0.8rem', color: '#fca5a5', display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '0.5rem', flexWrap: 'wrap' }}>
                         <span>⚠️ {warn.message}</span>
                         <Link href="/store/deliveries" style={{ color: '#fff', textDecoration: 'underline', fontWeight: 600, whiteSpace: 'nowrap' }}>
                           Add Inward
