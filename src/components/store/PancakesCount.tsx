@@ -595,7 +595,7 @@ export function PancakesCount() {
                               <div key={nr.code}>
                                 <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '0.25rem' }}>
                                   <span style={{ fontSize: '0.84rem', fontWeight: 600 }}>
-                                    🎂 {nr.name} Made Today
+                                    {nr.code === 'nutella_injection' ? '💉' : '🎂'} {nr.name} {nr.code === 'nutella_injection' ? 'Filled Today' : 'Made Today'}
                                     {savedPrep.has(nr.code) && <span style={{ color: 'var(--success)', fontSize: '0.78rem', marginLeft: '0.4rem' }}>✓ saved</span>}
                                   </span>
                                   <span style={{ fontSize: '0.75rem', color: perUnit > 0 ? 'var(--text-secondary)' : 'var(--warning)' }}>
