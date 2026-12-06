@@ -10,6 +10,7 @@ import {
   SalesItem,
 } from '@/lib/services/rista-parser';
 import { BR_BRAND_ID, isRollCakeItem } from '@/lib/br';
+import { matchWaffleRecipe } from '@/lib/stock/waffle-recipes';
 import {
   BulkTub,
   computeSealedGrams,
@@ -529,6 +530,20 @@ export default function LiveStoreAuditPage() {
 
     if (uploadedItems) {
       uploadedItems.items.forEach(sold => {
+        const waffleIngs = matchWaffleRecipe(sold.item_name, sold.variant);
+        if (waffleIngs) {
+          waffleIngs.forEach(ing => {
+            const match = stockRows.find(r =>
+              r.name.trim().toLowerCase().includes(ing.itemNameMatch.toLowerCase())
+            );
+            if (match) {
+              consumptionByItem[match.itemId] =
+                (consumptionByItem[match.itemId] || 0) + ing.qtyPerUnit * sold.quantity_sold;
+            }
+          });
+          return;
+        }
+
         const soldName = sold.item_name.trim().toLowerCase();
         const match = stockRows.find(
           r => r.name.trim().toLowerCase() === soldName || soldName.includes(r.name.trim().toLowerCase())
