@@ -218,24 +218,24 @@ export default function TonightPage() {
       icon: '💰',
       time: s.morningCashTime,
     },
-    {
+    ...(br ? [{
       id: 'open',
       when: 'Opening',
-      title: br ? 'Weigh ice cream' : 'Weigh daily stock',
+      title: 'Weigh ice cream',
       text: s.flavours > 0 && s.opened >= s.flavours
-        ? `All ${s.flavours} ${br ? 'flavours' : 'items'} weighed at ${s.openedTime}`
+        ? `All ${s.flavours} flavours weighed at ${s.openedTime}`
         : s.opened > 0
           ? `${s.opened} of ${s.flavours} weighed · Last at ${s.openedTime}`
-          : s.flavours > 0 ? `Weigh ${s.flavours} ${br ? 'tubs' : 'tracked items'} before store opening` : `No ${br ? 'flavours' : 'items'} set up`,
+          : s.flavours > 0 ? `Weigh ${s.flavours} tubs before store opening` : 'No flavours set up',
       done: s.flavours > 0 && s.opened >= s.flavours,
       href: '/store/count',
-      icon: br ? '🍨' : '🥞',
+      icon: '🍨',
       time: s.openedTime,
-    },
+    }] : []),
     {
       id: 'close',
       when: 'Closing',
-      title: br ? 'Weigh ice cream' : 'Weigh daily stock',
+      title: br ? 'Weigh ice cream' : 'Weigh closing stock',
       text: s.flavours > 0 && s.closed >= s.flavours
         ? `All ${s.flavours} ${br ? 'flavours' : 'items'} weighed at ${s.closedTime}`
         : s.closed > 0

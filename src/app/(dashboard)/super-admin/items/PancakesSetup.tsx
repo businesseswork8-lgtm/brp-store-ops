@@ -200,7 +200,7 @@ export function PancakesSetup({ initialTab }: { initialTab?: Tab }) {
     setSaving(false);
     if (error) { notify('Could not add: ' + error.message, false); return; }
     setForm(f => ({ ...f, name: '', pack_size: '' }));
-    notify(`${name} added — Day 1 Opening weigh will auto-start tracking`);
+    notify(`${name} added — first closing weigh will auto-start tracking for the next day`);
     load();
   };
 
@@ -344,7 +344,7 @@ export function PancakesSetup({ initialTab }: { initialTab?: Tab }) {
         <div>
           <h1 className={styles.title}>99 Pancakes Setup</h1>
           <p className={styles.subtitle}>
-            {activeItems.length} daily tracked items weighed at opening and closing (net weight in g/ml; pack + open for pack items like Milk Tetra).
+            {activeItems.length} daily tracked items weighed at closing (previous day&apos;s closing automatically carries forward as next day&apos;s opening; net weight in g/ml, pack + open for pack items like Milk Tetra).
             Allowance = % of sales/prep usage (with a small daily floor) before an item flags as <strong>Over Limit</strong>.
           </p>
         </div>
@@ -661,7 +661,7 @@ export function PancakesSetup({ initialTab }: { initialTab?: Tab }) {
           {canEdit && (
             <div className={styles.card}>
               <h2 className={styles.tierTitle}>
-                Add a tracked item <span className={styles.count}>Day 1 Opening weigh auto-starts tracking</span>
+                Add a tracked item <span className={styles.count}>First closing weigh auto-starts tracking for next day</span>
               </h2>
               <div className={styles.formGrid}>
                 <label className={styles.field}>

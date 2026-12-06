@@ -88,7 +88,7 @@ export const PANCAKE_STATUS: Record<
   CHECK: { label: '🔍 CHECK GAIN', cls: 'badgeWarning', help: 'More stock left than expected — miscount, or a delivery / prep not entered?' },
   OK: { label: '✓ OK', cls: 'badgeSuccess', help: 'Within allowance.' },
   NO_SALES: { label: '📊 Pending Sales', cls: 'badgeDefault', help: 'Sales By Items not uploaded for this period.' },
-  NOT_COUNTED: { label: '⏳ Pending Weigh', cls: 'badgeDefault', help: 'Opening or closing weigh is missing.' },
+  NOT_COUNTED: { label: '⏳ Pending Weigh', cls: 'badgeDefault', help: 'Previous closing or today’s closing weigh is missing.' },
 };
 
 export function formatNetGrams(g: number | null | undefined): string {

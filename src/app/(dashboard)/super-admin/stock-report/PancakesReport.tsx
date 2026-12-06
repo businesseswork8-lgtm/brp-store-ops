@@ -3,7 +3,7 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import Link from 'next/link';
 import { useActiveStore } from '@/lib/hooks/useActiveStore';
-import { istDate, addDays, displayDate } from '@/lib/dates';
+import { istDate, addDays, displayDate, shortDate } from '@/lib/dates';
 import {
   PANCAKE_STATUS,
   PancakeReportRow,
@@ -79,7 +79,7 @@ export function PancakesReport() {
         <div>
           <h1 className={styles.title}>🥞 {store.name} — Stock Report</h1>
           <p className={styles.subtitle}>
-            Period: <strong>{displayDate(from)}{from !== to ? ` → ${displayDate(to)}` : ''}</strong> · Opening + Received + Prep In − Prep Out − Rista Sales − Wastage vs Closing.
+            Period: <strong>{displayDate(from)}{from !== to ? ` → ${displayDate(to)}` : ''}</strong> · Prev Closing (Opening) + Received + Prep In − Prep Out − Rista Sales − Wastage vs Closing.
           </p>
         </div>
         <div style={{ display: 'flex', gap: '0.5rem', flexWrap: 'wrap' }}>
@@ -154,7 +154,7 @@ export function PancakesReport() {
             <thead>
               <tr>
                 <th>Item</th>
-                <th>Opening</th>
+                <th>Opening (Prev Close)</th>
                 <th>Received</th>
                 <th>Prep (+/−)</th>
                 <th>Closing</th>
@@ -175,14 +175,20 @@ export function PancakesReport() {
                       {r.item_name}
                       <div style={{ fontSize: '0.74rem', color: 'var(--text-secondary)' }}>{r.category_name}</div>
                     </td>
-                    <td>{formatQty(r.opening, r.uom)}</td>
+                    <td>
+                      <div>{formatQty(r.opening, r.uom)}</div>
+                      {r.opening_date && <div style={{ fontSize: '0.72rem', color: 'var(--text-secondary)' }}>({shortDate(r.opening_date)})</div>}
+                    </td>
                     <td>{r.received ? formatQty(r.received, r.uom) : '—'}</td>
                     <td style={{ whiteSpace: 'nowrap', fontSize: '0.82rem' }}>
                       {r.prep_in > 0 && <div style={{ color: 'var(--success)' }}>+{formatQty(r.prep_in, r.uom)}</div>}
                       {r.prep_out > 0 && <div style={{ color: 'var(--warning)' }}>−{formatQty(r.prep_out, r.uom)}</div>}
                       {!r.prep_in && !r.prep_out && '—'}
                     </td>
-                    <td>{formatQty(r.closing, r.uom)}</td>
+                    <td>
+                      <div>{formatQty(r.closing, r.uom)}</div>
+                      {r.closing_date && <div style={{ fontSize: '0.72rem', color: 'var(--text-secondary)' }}>({shortDate(r.closing_date)})</div>}
+                    </td>
                     <td>{formatQty(r.used, r.uom)}</td>
                     <td>{r.sold ? formatQty(r.sold, r.uom) : '—'}</td>
                     <td>{r.wasted ? formatQty(r.wasted, r.uom) : '—'}</td>
