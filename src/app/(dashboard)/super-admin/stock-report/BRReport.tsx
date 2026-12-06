@@ -2123,7 +2123,7 @@ export function BRReport() {
           position: 'fixed', inset: 0, background: 'rgba(0,0,0,0.72)', backdropFilter: 'blur(3px)',
           display: 'flex', alignItems: 'center', justifyContent: 'center', zIndex: 1000, padding: '1rem',
         }}>
-          <div className={styles.card} style={{ width: '100%', maxWidth: 460, padding: '1.5rem', background: 'var(--bg-primary)', border: '1px solid rgba(239,68,68,0.5)' }}>
+          <div className={styles.card} style={{ width: '100%', maxWidth: 460, padding: '1.5rem', background: '#14151f', border: '1px solid rgba(239,68,68,0.5)', boxShadow: '0 12px 36px rgba(0,0,0,0.6)' }}>
             <h3 style={{ margin: '0 0 0.5rem', color: '#f87171' }}>
               ⚠️ Reset {resetSessionModal.session === 'opening' ? 'Morning / Opening' : 'Closing'} Stock Weigh
             </h3>
@@ -2202,11 +2202,17 @@ export function BRReport() {
         const fullBoxG = isRC ? (isIr ? 637 : 900) : FULL_BOX_GRAMS;
         const tareG = isRC ? 310 : EMPTY_BOX_GRAMS;
         const maxGross = Math.max(MAX_OPEN_BOX_GROSS_GRAMS, fullBoxG + tareG + 500);
+        const trackedSealed = isRC ? [] : bulkTubs.filter(t => t.item_id === editModal.item_id && t.status === 'sealed');
+        const sealedCalc = isRC
+          ? { sealedGrams: (Number(editModal.unopened_boxes) || 0) * fullBoxG, trackedCount: 0, untrackedCount: Number(editModal.unopened_boxes) || 0 }
+          : computeSealedGrams(Number(editModal.unopened_boxes) || 0, trackedSealed, fullBoxG);
+        const openNetPreview = editModal.open_box_gross > tareG ? editModal.open_box_gross - tareG : 0;
+        const totalPreview = sealedCalc.sealedGrams + openNetPreview;
         return (
         <div style={{
-          position: 'fixed', inset: 0, background: 'rgba(0,0,0,0.6)', display: 'flex', alignItems: 'center', justifyContent: 'center', zIndex: 999
+          position: 'fixed', inset: 0, background: 'rgba(0,0,0,0.75)', backdropFilter: 'blur(3px)', display: 'flex', alignItems: 'center', justifyContent: 'center', zIndex: 999, padding: '1rem'
         }}>
-          <div className={styles.card} style={{ width: '100%', maxWidth: 440, padding: '1.5rem', background: 'var(--bg-primary)', border: '1px solid var(--border-color)' }}>
+          <div className={styles.card} style={{ width: '100%', maxWidth: 460, padding: '1.5rem', background: '#14151f', border: '1px solid var(--border-color)', boxShadow: '0 12px 36px rgba(0,0,0,0.6)' }}>
             <h3 style={{ margin: '0 0 0.5rem' }}>
               ✏️ Edit {editModal.session === 'opening' ? 'Opening' : 'Closing'} Count
             </h3>
@@ -2217,7 +2223,9 @@ export function BRReport() {
             <div style={{ display: 'flex', flexDirection: 'column', gap: '1rem', marginBottom: '1.25rem' }}>
               <div>
                 <label style={{ display: 'block', fontSize: '0.85rem', fontWeight: 600, marginBottom: '0.3rem' }}>
-                  Unopened Sealed Boxes ({fullBoxG.toLocaleString('en-IN')} g each):
+                  {isRC
+                    ? `Unopened Sealed Boxes (${fullBoxG.toLocaleString('en-IN')} g each):`
+                    : 'Unopened Sealed Bulks (Actual Weighed):'}
                 </label>
                 <input
                   type="number"
@@ -2229,6 +2237,18 @@ export function BRReport() {
                   onWheel={e => e.currentTarget.blur()}
                   onKeyDown={e => { if (e.key === 'ArrowUp' || e.key === 'ArrowDown') e.preventDefault(); }}
                 />
+                {!isRC && trackedSealed.length > 0 && (
+                  <div style={{ fontSize: '0.76rem', color: '#9aa4ff', marginTop: '0.35rem' }}>
+                    ❄️ Tracked freezer bulks:{' '}
+                    {trackedSealed.map(t => `${Math.round(t.gross_grams)}g (${Math.round(t.net_grams)}g net)`).join(' + ')}
+                    {' = '}<strong>{sealedCalc.sealedGrams.toLocaleString('en-IN')} g net</strong>
+                  </div>
+                )}
+                {!isRC && trackedSealed.length === 0 && (Number(editModal.unopened_boxes) || 0) > 0 && (
+                  <div style={{ fontSize: '0.75rem', color: 'var(--text-secondary)', marginTop: '0.3rem' }}>
+                    No weighed freezer bulks logged for this flavour yet (using {FULL_BOX_GRAMS.toLocaleString('en-IN')} g fallback).
+                  </div>
+                )}
               </div>
 
               <div>
@@ -2248,6 +2268,13 @@ export function BRReport() {
                 />
                 <span style={{ fontSize: '0.75rem', color: 'var(--text-secondary)', marginTop: '0.25rem', display: 'block' }}>
                   Empty {isRC ? 'tray tare of 310 g' : `box tare of ${EMPTY_BOX_GRAMS} g`} is deducted automatically (max {maxGross} g).
+                </span>
+              </div>
+
+              <div style={{ padding: '0.6rem 0.8rem', borderRadius: '8px', background: 'rgba(95,107,255,0.1)', border: '1px solid rgba(95,107,255,0.28)', fontSize: '0.82rem' }}>
+                Total Net: <strong>{totalPreview.toLocaleString('en-IN')} g ({(totalPreview / 1000).toFixed(2)} kg)</strong>
+                <span style={{ color: 'var(--text-secondary)', marginLeft: '0.45rem' }}>
+                  ({sealedCalc.sealedGrams.toLocaleString('en-IN')} g sealed + {openNetPreview.toLocaleString('en-IN')} g open)
                 </span>
               </div>
             </div>
