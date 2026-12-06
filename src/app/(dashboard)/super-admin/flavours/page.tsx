@@ -4,6 +4,7 @@ import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { createClient } from '@/lib/supabase/client';
 import styles from './flavours.module.css';
 import { BRSettings } from './BRSettings';
+import { CabinetPlanogram } from '@/components/store/CabinetPlanogram';
 
 type Tier = { id: string; name: string; sort_order: number; bulk_price: number };
 type Flavour = {
@@ -19,6 +20,8 @@ type Flavour = {
   allowance_percent?: number | null;
   tare_grams: number;
   rista_names: string;
+  cabinet_side?: 'left' | 'right' | null;
+  cabinet_slot?: number | null;
 };
 type Tab = 'sizes' | 'flavours' | 'matching';
 const TABS: { id: Tab; label: string }[] = [
@@ -46,6 +49,7 @@ export default function FlavoursPage({ initialTab }: { initialTab?: Tab }) {
   const [saving, setSaving] = useState(false);
   const [search, setSearch] = useState('');
   const [showRemoved, setShowRemoved] = useState(false);
+  const [showPlanogram, setShowPlanogram] = useState(false);
   const [form, setForm] = useState({ name: '', category_id: '', sub_category: SUB_CATEGORIES[0], is_new: true });
   const [tab, setTab] = useState<Tab>(initialTab || 'flavours');
   const [allowEdits, setAllowEdits] = useState<Record<string, string>>({});
@@ -69,7 +73,7 @@ export default function FlavoursPage({ initialTab }: { initialTab?: Tab }) {
     const tierList = (tierRows || []) as Tier[];
     const { data: flavourRows } = tierList.length
       ? await supabase.from('items')
-          .select('id, code, name, sub_category, is_new, is_active, category_id, full_box_grams, tasting_allowance_grams, allowance_percent, tare_grams, rista_names')
+          .select('id, code, name, sub_category, is_new, is_active, category_id, full_box_grams, tasting_allowance_grams, allowance_percent, tare_grams, rista_names, cabinet_side, cabinet_slot')
           .in('category_id', tierList.map(t => t.id))
           .order('name')
       : { data: [] };
@@ -97,6 +101,13 @@ export default function FlavoursPage({ initialTab }: { initialTab?: Tab }) {
     }, 0);
     return `${prefix}-${String(max + 1).padStart(3, '0')}`;
   }, [flavours, tiers, form.category_id]);
+
+  const saveCabinetSide = async (f: Flavour, side: 'left' | 'right' | null) => {
+    const { error } = await supabase.from('items').update({ cabinet_side: side }).eq('id', f.id);
+    if (error) { notify('Could not save cabinet side: ' + error.message, false); return; }
+    setFlavours(prev => prev.map(x => x.id === f.id ? { ...x, cabinet_side: side } : x));
+    notify(`${f.name}: ${side === 'left' ? 'Left Side' : side === 'right' ? 'Right Side' : 'Not in cabinet'}`);
+  };
 
   const addFlavour = async () => {
     const name = form.name.trim();
@@ -324,7 +335,29 @@ export default function FlavoursPage({ initialTab }: { initialTab?: Tab }) {
           <input type="checkbox" checked={showRemoved} onChange={e => setShowRemoved(e.target.checked)} />
           Show removed
         </label>
+        <span style={{ fontSize: '0.82rem', color: 'var(--text-secondary)', marginLeft: 'auto', display: 'inline-flex', alignItems: 'center', gap: '0.6rem', flexWrap: 'wrap' }}>
+          <span>
+            🌡️ Planogram: <strong>◀ Left {flavours.filter(f => f.is_active && f.cabinet_side === 'left').length}</strong> ·{' '}
+            <strong>▶ Right {flavours.filter(f => f.is_active && f.cabinet_side === 'right').length}</strong>
+          </span>
+          <button
+            type="button"
+            className={styles.secondary}
+            style={{ padding: '0.35rem 0.65rem', fontSize: '0.8rem' }}
+            onClick={() => setShowPlanogram(v => !v)}
+          >
+            🗺️ {showPlanogram ? 'Hide Visual Layout' : 'Visual Cabinet Layout'}
+          </button>
+        </span>
       </div>
+
+      {showPlanogram && (
+        <CabinetPlanogram
+          supabase={supabase}
+          flavours={flavours.filter(f => f.is_active)}
+          onUpdated={load}
+        />
+      )}
 
       {tiers.map(tier => {
         const list = visible.filter(f => f.category_id === tier.id);
@@ -389,6 +422,26 @@ export default function FlavoursPage({ initialTab }: { initialTab?: Tab }) {
                 </span>
                 <span className={styles.meta}>{f.sub_category || '—'}</span>
                 <span className={styles.meta}>{f.code || ''}</span>
+                <span className={styles.meta}>
+                  {canEdit ? (
+                    <select
+                      className={styles.search}
+                      style={{ width: 128, minWidth: 0, flex: 'none', padding: '0.32rem 0.45rem', fontSize: '0.78rem' }}
+                      aria-label={`${f.name} cabinet side`}
+                      title="Dipping cabinet side for daily temperature spot-check"
+                      value={f.cabinet_side || ''}
+                      onChange={e => saveCabinetSide(f, (e.target.value || null) as 'left' | 'right' | null)}
+                    >
+                      <option value="">— No side</option>
+                      <option value="left">◀ Left Side</option>
+                      <option value="right">▶ Right Side</option>
+                    </select>
+                  ) : (
+                    <span style={{ fontSize: '0.78rem', color: 'var(--text-secondary)' }}>
+                      {f.cabinet_side === 'left' ? '◀ Left' : f.cabinet_side === 'right' ? '▶ Right' : '—'}
+                    </span>
+                  )}
+                </span>
                 {canEdit ? (
                   <span className={styles.meta} style={{ display: 'inline-flex', alignItems: 'center', gap: '0.25rem' }}>
                     <input

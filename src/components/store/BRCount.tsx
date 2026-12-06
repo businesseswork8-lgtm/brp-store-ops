@@ -6,11 +6,14 @@ import styles from '@/app/(dashboard)/store/store.module.css';
 import { useActiveStore } from '@/lib/hooks/useActiveStore';
 import { istDate, addDays, displayDate, isLateNightShift, formatTime, formatDateTime } from '@/lib/dates';
 import { BoxEntry, boxEntryEmpty, boxNet, EMPTY_BOX_GRAMS, FULL_BOX_GRAMS } from '@/lib/icecream';
-import { Session, grams, repairLateNightBRCounts } from '@/lib/br';
+import { Session, CabinetSide, grams, pickDailyTempSpotCheck, repairLateNightBRCounts } from '@/lib/br';
 import { StockTabs } from '@/components/store/StockTabs';
+import { CabinetPlanogram } from '@/components/store/CabinetPlanogram';
 
 type Flavour = {
   id: string; name: string; tare_grams: number; full_box_grams: number | null;
+  cabinet_side?: CabinetSide;
+  cabinet_slot?: number | null;
   item_categories: { name: string; sort_order: number };
 };
 type StaffMember = { id: string; name: string };
@@ -22,15 +25,18 @@ export function BRCount() {
   const [flavours, setFlavours] = useState<Flavour[]>([]);
   const [session, setSession] = useState<Session>('opening');
   const [entries, setEntries] = useState<Record<Session, Record<string, BoxEntry>>>({ opening: {}, closing: {} });
+  const [temps, setTemps] = useState<Record<Session, Record<string, string>>>({ opening: {}, closing: {} });
   const [saved, setSaved] = useState<Record<Session, Set<string>>>({ opening: new Set(), closing: new Set() });
   const [savingId, setSavingId] = useState<string | null>(null);
   const [lastNight, setLastNight] = useState<Record<string, number>>({});
   const [lastNightBoxes, setLastNightBoxes] = useState<Record<string, BoxEntry>>({});
+  const [todayInward, setTodayInward] = useState<Record<string, { boxes: number; grams: number }>>({});
   const [staffList, setStaffList] = useState<StaffMember[]>([]);
   const [staff, setStaff] = useState('');
   const [search, setSearch] = useState('');
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
+  const [showPlanogram, setShowPlanogram] = useState(false);
   const [toast, setToast] = useState<{ message: string; type: 'success' | 'error' } | null>(null);
 
   const debounceTimers = useRef<Record<string, ReturnType<typeof setTimeout>>>({});
@@ -62,23 +68,36 @@ export function BRCount() {
       setStaff('');
       staffRef.current = '';
       setEntries({ opening: {}, closing: {} });
+      setTemps({ opening: {}, closing: {} });
       setSaved({ opening: new Set(), closing: new Set() });
     }
 
     await repairLateNightBRCounts(supabase, store.id);
-    const [{ data: st }, { data: rows }, { data: counts }] = await Promise.all([
+    const [{ data: st }, { data: rows }, { data: counts }, { data: inwardRows }] = await Promise.all([
       supabase.from('staff_members').select('id, name').eq('store_id', store.id).eq('is_active', true).order('name'),
       supabase.from('items')
-        .select('id, name, tare_grams, full_box_grams, item_categories!inner(brand_id, is_flavour, name, sort_order)')
+        .select('id, name, tare_grams, full_box_grams, cabinet_side, cabinet_slot, item_categories!inner(brand_id, is_flavour, name, sort_order)')
         .eq('is_active', true).eq('item_categories.brand_id', store.brand_id).eq('item_categories.is_flavour', true)
         .order('name'),
-      supabase.from('br_flavour_counts').select('item_id, count_date, session, unopened_boxes, open_box_gross, grams, staff_member_id, created_at, updated_at')
+      supabase.from('br_flavour_counts').select('item_id, count_date, session, unopened_boxes, open_box_gross, grams, temperature_c, staff_member_id, created_at, updated_at')
         .eq('store_id', store.id).gte('count_date', addDays(activeDate, -1)).lte('count_date', activeDate),
+      supabase.from('purchase_orders').select('item_id, boxes, quantity, movement')
+        .eq('store_id', store.id).eq('entry_date', activeDate),
     ]);
+    const inwardMap: Record<string, { boxes: number; grams: number }> = {};
+    (inwardRows || []).forEach(d => {
+      if (d.movement === 'out') return;
+      const prev = inwardMap[d.item_id] || { boxes: 0, grams: 0 };
+      prev.boxes += Number(d.boxes) || 0;
+      prev.grams += Number(d.quantity) || 0;
+      inwardMap[d.item_id] = prev;
+    });
+    setTodayInward(inwardMap);
     const list = ((rows || []) as unknown as Flavour[])
       .map(f => ({ ...f, tare_grams: Number(f.tare_grams) || EMPTY_BOX_GRAMS, full_box_grams: f.full_box_grams === null ? null : Number(f.full_box_grams) }))
       .sort((a, b) => a.item_categories.sort_order - b.item_categories.sort_order || a.name.localeCompare(b.name));
     const e: Record<Session, Record<string, BoxEntry>> = { opening: {}, closing: {} };
+    const tm: Record<Session, Record<string, string>> = { opening: {}, closing: {} };
     const s: Record<Session, Set<string>> = { opening: new Set(), closing: new Set() };
     const times: Record<Session, string | null> = { opening: null, closing: null };
     const ln: Record<string, number> = {};
@@ -88,6 +107,9 @@ export function BRCount() {
       if (c.count_date === activeDate) {
         const ses = c.session as Session;
         e[ses][c.item_id] = { unopened: String(c.unopened_boxes ?? 0), openGross: Number(c.open_box_gross) > 0 ? String(c.open_box_gross) : '' };
+        if (c.temperature_c !== null && c.temperature_c !== undefined) {
+          tm[ses][c.item_id] = String(c.temperature_c);
+        }
         s[ses].add(c.item_id);
         const t = c.updated_at || c.created_at;
         if (t && (!times[ses] || t > (times[ses] as string))) {
@@ -115,6 +137,7 @@ export function BRCount() {
       return { opening: mergedOpen, closing: mergedClose };
     });
     setSaved(s);
+    setTemps(tm);
     setLastSavedTimes(times);
     setLastNight(ln);
     setLastNightBoxes(lnB);
@@ -136,7 +159,7 @@ export function BRCount() {
   const cur = entries[session];
 
   // Auto-save a single item to Supabase as soon as entered or on blur (or delete if cleared)
-  const autoSaveItem = async (f: Flavour, entryOverride?: BoxEntry, isExplicitBlur = false) => {
+  const autoSaveItem = async (f: Flavour, entryOverride?: BoxEntry, isExplicitBlur = false, tempOverride?: string) => {
     if (!store) return;
     if (isExplicitBlur && debounceTimers.current[f.id]) {
       clearTimeout(debounceTimers.current[f.id]);
@@ -186,6 +209,8 @@ export function BRCount() {
 
     setSavingId(f.id);
     try {
+      const tempStr = tempOverride !== undefined ? tempOverride : (temps[session][f.id] ?? '');
+      const tempNum = tempStr.trim() !== '' && !isNaN(Number(tempStr)) ? Number(tempStr) : null;
       const { data: { user } } = await supabase.auth.getUser();
       const { error } = await supabase.from('br_flavour_counts').upsert({
         store_id: store.id,
@@ -195,6 +220,7 @@ export function BRCount() {
         unopened_boxes: Number(b.unopened) || 0,
         open_box_gross: r.grossGrams ?? (Number(b.openGross) || 0),
         grams: r.grams ?? 0,
+        temperature_c: tempNum,
         staff_member_id: currentStaff,
         submitted_by_profile_id: user?.id,
         updated_at: new Date().toISOString(),
@@ -235,6 +261,14 @@ export function BRCount() {
     }, 800);
   };
 
+  const setTemp = (f: Flavour, v: string) => {
+    setTemps(prev => ({ ...prev, [session]: { ...prev[session], [f.id]: v } }));
+    if (debounceTimers.current[f.id]) clearTimeout(debounceTimers.current[f.id]);
+    debounceTimers.current[f.id] = setTimeout(() => {
+      autoSaveItem(f, cur[f.id] || EMPTY, false, v);
+    }, 800);
+  };
+
   const save = async () => {
     if (!store) return;
     if (!staff) { showToast('Please select who is weighing', 'error'); return; }
@@ -247,11 +281,14 @@ export function BRCount() {
     for (const f of flavours) {
       const r = boxNet(f, cur[f.id]);
       if (r.error) { showToast(r.error, 'error'); return; }
+      const tempStr = temps[session][f.id] ?? '';
+      const tempNum = tempStr.trim() !== '' && !isNaN(Number(tempStr)) ? Number(tempStr) : null;
       rows.push({
         store_id: store.id, item_id: f.id, count_date: today, session,
         unopened_boxes: Number(cur[f.id].unopened) || 0,
         open_box_gross: r.grossGrams ?? (Number(cur[f.id].openGross) || 0),
         grams: r.grams ?? 0,
+        temperature_c: tempNum,
         staff_member_id: staff,
       });
     }
@@ -319,59 +356,6 @@ export function BRCount() {
     }
   };
 
-  const copyLastNightToOpening = async () => {
-    if (!store) return;
-    const currentStaff = staffRef.current;
-    if (!currentStaff) {
-      showToast('Select who is weighing at the top first', 'error');
-      return;
-    }
-    const flavoursWithLastNight = flavours.filter(f => lastNightBoxes[f.id] !== undefined);
-    if (!flavoursWithLastNight.length) {
-      showToast('No closing counts found from last night', 'error');
-      return;
-    }
-    const updatedOpening = { ...entries.opening };
-    const rowsToSave: Array<Record<string, unknown>> = [];
-    const { data: { user } } = await supabase.auth.getUser();
-
-    flavoursWithLastNight.forEach(f => {
-      const b = lastNightBoxes[f.id];
-      updatedOpening[f.id] = b;
-      const r = boxNet(f, b);
-      if (r && !r.error && r.grams !== null) {
-        rowsToSave.push({
-          store_id: store.id,
-          item_id: f.id,
-          count_date: today,
-          session: 'opening',
-          unopened_boxes: Number(b.unopened) || 0,
-          open_box_gross: r.grossGrams ?? (Number(b.openGross) || 0),
-          grams: r.grams,
-          staff_member_id: currentStaff,
-          submitted_by_profile_id: user?.id,
-          updated_at: new Date().toISOString(),
-        });
-      }
-    });
-
-    setEntries(x => ({ ...x, opening: updatedOpening }));
-
-    if (rowsToSave.length > 0) {
-      const { error } = await supabase.from('br_flavour_counts').upsert(rowsToSave, { onConflict: 'store_id,item_id,count_date,session' });
-      if (error) {
-        showToast('Could not copy last night counts: ' + error.message, 'error');
-      } else {
-        flavoursWithLastNight.forEach(f => dirtyKeysRef.current.delete(`opening:${f.id}`));
-        setSaved(prev => ({
-          ...prev,
-          opening: new Set([...prev.opening, ...flavoursWithLastNight.map(f => f.id)]),
-        }));
-        showToast(`Copied last night's closing for ${flavoursWithLastNight.length} flavours`, 'success');
-      }
-    }
-  };
-
   if (storeLoading || (loading && store)) return <div className={styles.spinner}></div>;
   if (!store) return <div className={styles.container}>No store is assigned to this login.</div>;
 
@@ -386,6 +370,39 @@ export function BRCount() {
     const r = boxNet(f, e);
     return t + (r.grams || 0);
   }, 0);
+
+  // Detect unexplained opening bulk / stock jumps compared to last night's closing without Stock Inward
+  const openingWarnings: Record<string, { type: 'PHANTOM_BULK' | 'OVERNIGHT_GAIN'; message: string }> = {};
+  if (session === 'opening') {
+    for (const f of flavours) {
+      const b = cur[f.id];
+      const prevB = lastNightBoxes[f.id];
+      if (!b || boxEntryEmpty(b) || !prevB) continue;
+      const r = boxNet(f, b);
+      if (r.error || r.grams === null) continue;
+      const prevUnopened = Number(prevB.unopened) || 0;
+      const currUnopened = Number(b.unopened) || 0;
+      const boxDiff = currUnopened - prevUnopened;
+      const prevGrams = lastNight[f.id] ?? 0;
+      const gramDiff = r.grams - prevGrams;
+      const inward = todayInward[f.id] || { boxes: 0, grams: 0 };
+
+      if (boxDiff > 0 && inward.boxes < boxDiff) {
+        openingWarnings[f.id] = {
+          type: 'PHANTOM_BULK',
+          message: `Packed bulk jumped ${prevUnopened} → ${currUnopened} (+${boxDiff} box${boxDiff > 1 ? 'es' : ''}) with ${inward.boxes} Stock Inward entered today.`,
+        };
+      } else if (gramDiff > 100 && inward.grams < gramDiff - 50) {
+        openingWarnings[f.id] = {
+          type: 'OVERNIGHT_GAIN',
+          message: `Opening is +${grams(gramDiff)} higher than last night's closing (${grams(prevGrams)}) without Stock Inward.`,
+        };
+      }
+    }
+  }
+  const warningFlavours = flavours.filter(f => openingWarnings[f.id]);
+  const spotCheckIds = pickDailyTempSpotCheck(flavours, store.id, today, 2);
+  const spotCheckFlavours = flavours.filter(f => spotCheckIds.has(f.id));
 
   return (
     <div className={styles.container}>
@@ -448,7 +465,7 @@ export function BRCount() {
         <input className={styles.input} style={{ flex: 1, minWidth: 180 }} placeholder="Search flavour…" value={search} onChange={e => setSearch(e.target.value)} />
       </div>
 
-      {/* Helpful 1-click speed shortcuts */}
+      {/* Helpful 1-click speed shortcut + Cabinet Planogram toggle */}
       <div style={{ display: 'flex', gap: '0.75rem', flexWrap: 'wrap', margin: '0.75rem 0 1rem' }}>
         {missingCount > 0 && (
           <button
@@ -460,17 +477,88 @@ export function BRCount() {
             ⚡ Set {missingCount} unstocked flavour{missingCount > 1 ? 's' : ''} to 0 boxes
           </button>
         )}
-        {session === 'opening' && Object.keys(lastNightBoxes).length > 0 && (
-          <button
-            type="button"
-            className={styles.secondaryButton}
-            onClick={copyLastNightToOpening}
-            style={{ fontSize: '0.82rem', padding: '0.45rem 0.8rem', background: 'var(--bg-secondary)', border: '1px solid var(--border-color)', borderRadius: '6px' }}
-          >
-            📋 Copy last night&apos;s closing as opening
-          </button>
-        )}
+        <button
+          type="button"
+          className={styles.secondaryButton}
+          onClick={() => setShowPlanogram(v => !v)}
+          style={{ fontSize: '0.82rem', padding: '0.45rem 0.8rem', background: showPlanogram ? 'rgba(59,130,246,0.16)' : 'var(--bg-secondary)', border: '1px solid var(--border-color)', borderRadius: '6px' }}
+        >
+          🗺️ {showPlanogram ? 'Hide Cabinet Layout' : 'Cabinet Layout (Edit Planogram)'}
+        </button>
       </div>
+
+      {showPlanogram && (
+        <CabinetPlanogram
+          supabase={supabase}
+          flavours={flavours}
+          spotCheckIds={spotCheckIds}
+          onUpdated={load}
+        />
+      )}
+
+      {session === 'opening' && warningFlavours.length > 0 && (
+        <div
+          style={{
+            padding: '0.85rem 1rem',
+            background: 'rgba(239, 68, 68, 0.1)',
+            border: '1px solid rgba(239, 68, 68, 0.45)',
+            borderRadius: '8px',
+            marginBottom: '1rem',
+            fontSize: '0.88rem',
+            color: 'var(--text-primary)',
+          }}
+        >
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '0.75rem', flexWrap: 'wrap', marginBottom: '0.35rem' }}>
+            <strong style={{ color: '#ef4444' }}>
+              🚨 Stock Continuity Warning ({warningFlavours.length} flavour{warningFlavours.length > 1 ? 's' : ''})
+            </strong>
+            <Link
+              href="/store/deliveries"
+              style={{
+                fontSize: '0.8rem',
+                padding: '0.3rem 0.65rem',
+                borderRadius: '6px',
+                background: 'rgba(239, 68, 68, 0.16)',
+                color: '#fca5a5',
+                border: '1px solid rgba(239, 68, 68, 0.4)',
+                textDecoration: 'none',
+                fontWeight: 600,
+              }}
+            >
+              + Enter Stock Inward →
+            </Link>
+          </div>
+          <p style={{ margin: '0 0 0.4rem', color: 'var(--text-secondary)', fontSize: '0.82rem' }}>
+            New packed bulk or extra stock appeared in Opening compared to last night&apos;s Closing without a Stock Inward entry. Please enter Stock Inward first or verify the weigh:
+          </p>
+          <ul style={{ margin: 0, paddingLeft: '1.2rem', fontSize: '0.82rem', display: 'flex', flexDirection: 'column', gap: '0.2rem' }}>
+            {warningFlavours.map(f => (
+              <li key={f.id}>
+                <strong>{f.name}:</strong> {openingWarnings[f.id].message}
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
+
+      {spotCheckFlavours.length > 0 && (
+        <div
+          style={{
+            padding: '0.75rem 1rem',
+            background: 'rgba(59, 130, 246, 0.08)',
+            border: '1px solid rgba(59, 130, 246, 0.3)',
+            borderRadius: '8px',
+            marginBottom: '1rem',
+            fontSize: '0.85rem',
+          }}
+        >
+          <strong>🌡️ Today&apos;s Temperature Spot-Check ({spotCheckFlavours.length} flavours):</strong>{' '}
+          <span style={{ color: 'var(--text-secondary)' }}>
+            Please record °C on these flavours —{' '}
+            {spotCheckFlavours.map(f => `${f.name} (${f.cabinet_side === 'left' ? 'Left' : 'Right'})`).join(', ')}.
+          </span>
+        </div>
+      )}
 
       {flavours.length === 0 && <p className={styles.statusText}>No flavours set up yet — ask your manager.</p>}
 
@@ -484,8 +572,13 @@ export function BRCount() {
                 const r = boxEntryEmpty(b) ? null : boxNet(f, b);
                 const isItemSaved = saved[session].has(f.id);
                 const isItemSaving = savingId === f.id;
+                const warn = openingWarnings[f.id];
                 return (
-                  <div key={f.id} className={styles.itemRow}>
+                  <div
+                    key={f.id}
+                    className={styles.itemRow}
+                    style={warn ? { border: '1px solid rgba(239, 68, 68, 0.55)', background: 'rgba(239, 68, 68, 0.05)' } : undefined}
+                  >
                     <div className={styles.itemInfo}>
                       <span className={styles.itemName}>
                         {f.name}
@@ -517,11 +610,31 @@ export function BRCount() {
                           onKeyDown={e => { if (e.key === 'ArrowUp' || e.key === 'ArrowDown') e.preventDefault(); }}
                           onBlur={() => autoSaveItem(f, cur[f.id] || EMPTY, true)} />
                       </label>
+                      {spotCheckIds.has(f.id) && (
+                        <label style={{ display: 'flex', flexDirection: 'column', gap: '0.25rem', fontSize: '0.75rem', color: '#93c5fd', flex: '1 1 95px', minWidth: 95, maxWidth: 120 }}>
+                          🌡️ Temp (°C)
+                          <input type="number" inputMode="decimal" step="0.1" className={styles.input}
+                            style={{ padding: '0.6rem 0.75rem', borderColor: 'rgba(59, 130, 246, 0.45)' }}
+                            value={temps[session][f.id] ?? ''} placeholder="e.g. -14" aria-label={`${f.name} temperature in celsius`}
+                            onChange={e => setTemp(f, e.target.value.replace(/[^0-9.-]/g, ''))}
+                            onWheel={e => e.currentTarget.blur()}
+                            onKeyDown={e => { if (e.key === 'ArrowUp' || e.key === 'ArrowDown') e.preventDefault(); }}
+                            onBlur={() => autoSaveItem(f, cur[f.id] || EMPTY, true, temps[session][f.id] ?? '')} />
+                        </label>
+                      )}
                     </div>
                     <div style={{ fontSize: '0.85rem', color: r?.error ? 'var(--danger)' : 'var(--text-secondary)' }}>
                       {r?.error || (r ? `= ${grams(r.grams)}` : '')}
-                      {session === 'opening' && lastNight[f.id] !== undefined && !r?.error ? `${r ? ' · ' : ''}last night ${grams(lastNight[f.id])}` : ''}
+                      {session === 'opening' && lastNight[f.id] !== undefined && !r?.error ? `${r ? ' · ' : ''}last night ${grams(lastNight[f.id])}${lastNightBoxes[f.id] ? ` (${Number(lastNightBoxes[f.id].unopened) || 0} packed)` : ''}` : ''}
                     </div>
+                    {warn && (
+                      <div style={{ marginTop: '0.35rem', padding: '0.45rem 0.65rem', borderRadius: '6px', background: 'rgba(239, 68, 68, 0.12)', border: '1px solid rgba(239, 68, 68, 0.35)', fontSize: '0.8rem', color: '#fca5a5', display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '0.5rem', flexWrap: 'wrap' }}>
+                        <span>⚠️ {warn.message}</span>
+                        <Link href="/store/deliveries" style={{ color: '#fff', textDecoration: 'underline', fontWeight: 600, whiteSpace: 'nowrap' }}>
+                          Add Inward
+                        </Link>
+                      </div>
+                    )}
                   </div>
                 );
               })}

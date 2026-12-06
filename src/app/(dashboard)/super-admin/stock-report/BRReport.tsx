@@ -8,9 +8,11 @@ import {
   BR_STATUS,
   BRReportRow,
   BRPeriodReportRow,
+  OvernightBreak,
   boxesLabel,
   computeBRAllowance,
   computeBRItemStockValue,
+  detectOvernightBreaks,
   grams,
   isRollCakeItem,
   repairLateNightBRCounts,
@@ -179,6 +181,9 @@ export function BRReport() {
   });
 
   const [inventory, setInventory] = useState<InventoryItem[]>([]);
+  const [overnightBreaks, setOvernightBreaks] = useState<OvernightBreak[]>([]);
+  const [showBreaksPanel, setShowBreaksPanel] = useState(true);
+  const [dayTemps, setDayTemps] = useState<Array<{ item_id: string; flavour: string; side: 'left' | 'right' | null; openingTemp: number | null; closingTemp: number | null }>>([]);
   const [unmatched, setUnmatched] = useState(0);
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
@@ -418,12 +423,14 @@ export function BRReport() {
           { data: flvRows },
           { data: recentCounts },
           { data: dateCounts },
+          { data: prevClosingCounts },
+          { data: dayDeliveries },
           { data: salesSummary },
         ] = await Promise.all([
           supabase.rpc('br_daily_report', { p_store_id: store.id, p_date: date }),
           supabase.rpc('br_sales_lines', { p_store_id: store.id, p_from: date, p_to: date }),
           supabase.from('items')
-            .select('id, name, allowance_percent, tasting_allowance_grams, tare_grams, full_box_grams, rate, item_categories!inner(brand_id, is_flavour, name, sort_order, bulk_price)')
+            .select('id, name, allowance_percent, tasting_allowance_grams, tare_grams, full_box_grams, rate, cabinet_side, item_categories!inner(brand_id, is_flavour, name, sort_order, bulk_price)')
             .eq('is_active', true)
             .eq('item_categories.brand_id', store.brand_id)
             .eq('item_categories.is_flavour', true)
@@ -435,9 +442,18 @@ export function BRReport() {
             .order('session', { ascending: true })
             .limit(2000),
           supabase.from('br_flavour_counts')
-            .select('item_id, count_date, session, unopened_boxes, open_box_gross, grams, staff_member_id, created_at, updated_at, staff_members(name)')
+            .select('item_id, count_date, session, unopened_boxes, open_box_gross, grams, temperature_c, staff_member_id, created_at, updated_at, staff_members(name)')
             .eq('store_id', store.id)
             .eq('count_date', date),
+          supabase.from('br_flavour_counts')
+            .select('item_id, count_date, session, unopened_boxes, open_box_gross, grams')
+            .eq('store_id', store.id)
+            .eq('count_date', addDays(date, -1))
+            .eq('session', 'closing'),
+          supabase.from('purchase_orders')
+            .select('item_id, quantity, boxes, movement, entry_date')
+            .eq('store_id', store.id)
+            .eq('entry_date', date),
           supabase.from('daily_sales_summary')
             .select('net_sales, has_summary, has_items, created_at')
             .eq('store_id', store.id)
@@ -446,14 +462,48 @@ export function BRReport() {
         ]);
 
         const allowMap: Record<string, number> = {};
+        const flvNameMap: Record<string, string> = {};
+        const flvSideMap: Record<string, 'left' | 'right' | null> = {};
         // eslint-disable-next-line @typescript-eslint/no-explicit-any
         (flvRows || []).forEach((f: any) => {
           const p = f.allowance_percent !== null && f.allowance_percent !== undefined
             ? Number(f.allowance_percent)
             : (Number(f.tasting_allowance_grams) > 0 ? Number(f.tasting_allowance_grams) : 5);
           allowMap[f.id] = p;
+          flvNameMap[f.id] = f.name;
+          flvSideMap[f.id] = f.cabinet_side ?? null;
         });
         setFlavourAllowMap(allowMap);
+
+        const tempByItem: Record<string, { openingTemp: number | null; closingTemp: number | null }> = {};
+        // eslint-disable-next-line @typescript-eslint/no-explicit-any
+        (dateCounts || []).forEach((c: any) => {
+          if (c.temperature_c === null || c.temperature_c === undefined) return;
+          if (!tempByItem[c.item_id]) tempByItem[c.item_id] = { openingTemp: null, closingTemp: null };
+          if (c.session === 'opening') tempByItem[c.item_id].openingTemp = Number(c.temperature_c);
+          if (c.session === 'closing') tempByItem[c.item_id].closingTemp = Number(c.temperature_c);
+        });
+        setDayTemps(
+          Object.entries(tempByItem)
+            .map(([item_id, t]) => ({
+              item_id,
+              flavour: flvNameMap[item_id] || 'Unknown',
+              side: flvSideMap[item_id] ?? null,
+              openingTemp: t.openingTemp,
+              closingTemp: t.closingTemp,
+            }))
+            .sort((a, b) => (a.side || 'z').localeCompare(b.side || 'z') || a.flavour.localeCompare(b.flavour))
+        );
+
+        setOvernightBreaks(
+          detectOvernightBreaks({
+            counts: [...(prevClosingCounts || []), ...(dateCounts || [])],
+            deliveries: dayDeliveries || [],
+            flavourNames: flvNameMap,
+            fromDate: date,
+            toDate: date,
+          })
+        );
 
         setError(e ? e.message : null);
         setRows(e ? [] : toReportRows(reportData));
@@ -645,6 +695,18 @@ export function BRReport() {
         };
 
         const flvItems = (flvRows || []) as unknown as FlvItem[];
+        const periodFlvNameMap: Record<string, string> = {};
+        flvItems.forEach(f => { periodFlvNameMap[f.id] = f.name; });
+
+        setOvernightBreaks(
+          detectOvernightBreaks({
+            counts,
+            deliveries: deliveries || [],
+            flavourNames: periodFlvNameMap,
+            fromDate: activeFrom,
+            toDate: activeTo,
+          })
+        );
 
         let totReceivedGrams = 0;
         let totReceivedBoxes = 0;
@@ -879,10 +941,19 @@ export function BRReport() {
   const over1d = rowsWithCalc.filter(r => r.shortageGrams > 0);
   const totalShortageGrams1d = over1d.reduce((t, r) => t + r.shortageGrams, 0);
   const totalAllowanceGrams1d = rowsWithCalc.reduce((t, r) => t + r.calculatedAllowance, 0);
-  const overnight1d = rows.filter(r => r.overnight_change !== null && r.overnight_change < -50);
+
+  const breaksByItem: Record<string, OvernightBreak[]> = {};
+  overnightBreaks.forEach(b => {
+    if (!breaksByItem[b.item_id]) breaksByItem[b.item_id] = [];
+    breaksByItem[b.item_id].push(b);
+  });
+  const phantomBulkBreaks = overnightBreaks.filter(b => b.type === 'PHANTOM_BULK');
+  const overnightGainBreaks = overnightBreaks.filter(b => b.type === 'OVERNIGHT_GAIN');
+  const overnightDropBreaks = overnightBreaks.filter(b => b.type === 'OVERNIGHT_DROP');
 
   const shown1d = rowsWithCalc.filter(r => {
-    if (onlyProblems && !(r.computedStatus === 'OVER' || r.computedStatus === 'CHECK' || (r.overnight_change ?? 0) < -50)) return false;
+    const hasBreak = Boolean(breaksByItem[r.item_id]?.length);
+    if (onlyProblems && !(r.computedStatus === 'OVER' || r.computedStatus === 'CHECK' || hasBreak || (r.overnight_change ?? 0) < -50 || (r.overnight_change ?? 0) > 50)) return false;
     if (searchQuery.trim() && !r.flavour.toLowerCase().includes(searchQuery.toLowerCase()) && !r.range_name.toLowerCase().includes(searchQuery.toLowerCase())) return false;
     return true;
   });
@@ -894,7 +965,8 @@ export function BRReport() {
   const totalAllowanceGramsPeriod = periodRows.reduce((t, r) => t + r.allowance, 0);
 
   const shownPeriod = periodRows.filter(r => {
-    if (onlyProblems && !(r.status === 'OVER' || r.status === 'CHECK')) return false;
+    const hasBreak = Boolean(breaksByItem[r.item_id]?.length);
+    if (onlyProblems && !(r.status === 'OVER' || r.status === 'CHECK' || hasBreak)) return false;
     if (searchQuery.trim() && !r.flavour.toLowerCase().includes(searchQuery.toLowerCase()) && !r.range_name.toLowerCase().includes(searchQuery.toLowerCase())) return false;
     return true;
   });
@@ -1315,9 +1387,176 @@ export function BRReport() {
               <Link href="/super-admin/items?brand=br&tab=matching" className={styles.secondaryButton}>Match them in Items</Link>
             </div>
           )}
-          {period === '1d' && overnight1d.length > 0 && (
-            <div className={styles.card}>
-              🌙 Overnight drop (today&apos;s opening lower than last night&apos;s closing): {overnight1d.map(r => `${r.flavour} ${signedGrams(r.overnight_change)}`).join(', ')}
+          {overnightBreaks.length > 0 && (
+            <div
+              className={styles.card}
+              style={{
+                border: phantomBulkBreaks.length > 0 ? '1px solid rgba(239, 68, 68, 0.5)' : '1px solid rgba(245, 158, 11, 0.45)',
+                background: phantomBulkBreaks.length > 0 ? 'rgba(239, 68, 68, 0.06)' : 'rgba(245, 158, 11, 0.05)',
+              }}
+            >
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '0.75rem', flexWrap: 'wrap' }}>
+                <div>
+                  <div style={{ fontWeight: 700, fontSize: '0.95rem', color: phantomBulkBreaks.length > 0 ? '#ef4444' : 'var(--warning)' }}>
+                    🔍 Stock Continuity Breaks Found ({overnightBreaks.length})
+                  </div>
+                  <div style={{ fontSize: '0.8rem', color: 'var(--text-secondary)', marginTop: '0.15rem' }}>
+                    {phantomBulkBreaks.length > 0 && (
+                      <span style={{ color: '#ef4444', fontWeight: 600, marginRight: '0.75rem' }}>
+                        🚨 {phantomBulkBreaks.length} New Packed Bulk without Inward
+                      </span>
+                    )}
+                    {overnightGainBreaks.length > 0 && (
+                      <span style={{ color: 'var(--warning)', fontWeight: 600, marginRight: '0.75rem' }}>
+                        ⚠️ {overnightGainBreaks.length} Overnight Gain
+                      </span>
+                    )}
+                    {overnightDropBreaks.length > 0 && (
+                      <span style={{ color: 'var(--warning)' }}>
+                        🌙 {overnightDropBreaks.length} Overnight Drop
+                      </span>
+                    )}
+                  </div>
+                </div>
+                <div style={{ display: 'flex', gap: '0.5rem', alignItems: 'center' }}>
+                  <Link href="/store/deliveries" className={styles.secondaryButton} style={{ fontSize: '0.78rem', padding: '0.35rem 0.65rem' }}>
+                    + Add Stock Inward
+                  </Link>
+                  <button
+                    type="button"
+                    className={styles.secondaryButton}
+                    onClick={() => setShowBreaksPanel(prev => !prev)}
+                    style={{ fontSize: '0.78rem', padding: '0.35rem 0.65rem' }}
+                  >
+                    {showBreaksPanel ? 'Hide Details ▲' : 'Show Details ▼'}
+                  </button>
+                </div>
+              </div>
+
+              {showBreaksPanel && (
+                <div style={{ overflowX: 'auto', marginTop: '0.75rem' }}>
+                  <table className={styles.table} style={{ fontSize: '0.82rem' }}>
+                    <thead>
+                      <tr>
+                        <th>Date</th>
+                        <th>Flavour</th>
+                        <th>Issue</th>
+                        <th className={styles.alignRight}>Prev Closing → Opening</th>
+                        <th className={styles.alignRight}>Diff</th>
+                        <th className={styles.alignRight}>Inward</th>
+                        <th className={styles.alignCenter}>Action</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {overnightBreaks.map((b, idx) => (
+                        <tr key={`${b.date}-${b.item_id}-${idx}`}>
+                          <td style={{ whiteSpace: 'nowrap', fontWeight: 600 }}>{shortDate(b.date)}</td>
+                          <td style={{ fontWeight: 600 }}>{b.flavour}</td>
+                          <td>
+                            {b.type === 'PHANTOM_BULK' ? (
+                              <span className={styles.badgeDanger}>🚨 New Bulk (No Inward)</span>
+                            ) : b.type === 'OVERNIGHT_GAIN' ? (
+                              <span className={styles.badgeWarning}>⚠️ Overnight Gain</span>
+                            ) : (
+                              <span className={styles.badgeWarning}>🌙 Overnight Drop</span>
+                            )}
+                          </td>
+                          <td className={styles.alignRight} style={{ whiteSpace: 'nowrap' }}>
+                            <span>
+                              {b.prevUnopened} box ({grams(b.prevGrams)}) → <strong>{b.currUnopened} box ({grams(b.currGrams)})</strong>
+                            </span>
+                          </td>
+                          <td
+                            className={styles.alignRight}
+                            style={{
+                              whiteSpace: 'nowrap',
+                              fontWeight: 700,
+                              color: b.type === 'PHANTOM_BULK' ? 'var(--danger)' : 'var(--warning)',
+                            }}
+                          >
+                            {b.boxDiff !== 0 ? `${b.boxDiff > 0 ? '+' : ''}${b.boxDiff} box · ` : ''}
+                            {signedGrams(b.gramDiff)}
+                          </td>
+                          <td className={styles.alignRight} style={{ whiteSpace: 'nowrap', color: b.inwardBoxes === 0 && b.boxDiff > 0 ? 'var(--danger)' : 'var(--text-secondary)' }}>
+                            {b.inwardBoxes > 0 || b.inwardGrams > 0 ? `${b.inwardBoxes} box (${grams(b.inwardGrams)})` : '0 (None)'}
+                          </td>
+                          <td className={styles.alignCenter} style={{ whiteSpace: 'nowrap' }}>
+                            <div style={{ display: 'inline-flex', gap: '0.35rem', alignItems: 'center' }}>
+                              {period !== '1d' && (
+                                <button
+                                  type="button"
+                                  className={styles.secondaryButton}
+                                  style={{ fontSize: '0.74rem', padding: '0.2rem 0.5rem' }}
+                                  onClick={() => {
+                                    setDate(b.date);
+                                    setPeriod('1d');
+                                  }}
+                                >
+                                  Inspect Day →
+                                </button>
+                              )}
+                              {canEdit && (
+                                <button
+                                  type="button"
+                                  className={styles.secondaryButton}
+                                  style={{ fontSize: '0.74rem', padding: '0.2rem 0.5rem' }}
+                                  onClick={() =>
+                                    openEditModal(
+                                      b.item_id,
+                                      b.flavour,
+                                      'opening',
+                                      b.date,
+                                      b.currUnopened,
+                                      b.currOpenGross,
+                                      null
+                                    )
+                                  }
+                                >
+                                  ✏️ Fix Opening
+                                </button>
+                              )}
+                            </div>
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </div>
+          )}
+
+          {period === '1d' && dayTemps.length > 0 && (
+            <div className={styles.card} style={{ border: '1px solid rgba(59, 130, 246, 0.3)', background: 'rgba(59, 130, 246, 0.04)' }}>
+              <div style={{ fontWeight: 700, fontSize: '0.92rem', marginBottom: '0.5rem' }}>
+                🌡️ Spot-Check Temperatures ({fmtDate(date)})
+              </div>
+              <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.6rem' }}>
+                {dayTemps.map(t => (
+                  <div
+                    key={t.item_id}
+                    style={{
+                      padding: '0.45rem 0.7rem',
+                      borderRadius: '6px',
+                      background: 'var(--bg-secondary)',
+                      border: '1px solid var(--border-color)',
+                      fontSize: '0.8rem',
+                    }}
+                  >
+                    <div style={{ fontWeight: 600 }}>
+                      {t.flavour}{' '}
+                      {t.side && (
+                        <span style={{ fontSize: '0.72rem', color: 'var(--text-secondary)', fontWeight: 400 }}>
+                          ({t.side === 'left' ? 'Left' : 'Right'})
+                        </span>
+                      )}
+                    </div>
+                    <div style={{ color: 'var(--text-secondary)', marginTop: '0.15rem' }}>
+                      🌅 {t.openingTemp !== null ? `${t.openingTemp}°C` : '—'} · 🌙 {t.closingTemp !== null ? `${t.closingTemp}°C` : '—'}
+                    </div>
+                  </div>
+                ))}
+              </div>
             </div>
           )}
 
@@ -1378,6 +1617,34 @@ export function BRReport() {
                         <td className={styles.stickyCol} style={{ fontWeight: 600 }}>
                           {r.flavour}
                           <div style={{ fontSize: '0.72rem', color: 'var(--text-secondary)' }}>{r.range_name}</div>
+                          {breaksByItem[r.item_id]?.length > 0 && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setDate(breaksByItem[r.item_id][0].date);
+                                setPeriod('1d');
+                              }}
+                              style={{
+                                marginTop: '0.25rem',
+                                fontSize: '0.68rem',
+                                padding: '0.15rem 0.4rem',
+                                borderRadius: '4px',
+                                border: breaksByItem[r.item_id].some(b => b.type === 'PHANTOM_BULK')
+                                  ? '1px solid rgba(239,68,68,0.45)'
+                                  : '1px solid rgba(245,158,11,0.45)',
+                                background: breaksByItem[r.item_id].some(b => b.type === 'PHANTOM_BULK')
+                                  ? 'rgba(239,68,68,0.12)'
+                                  : 'rgba(245,158,11,0.12)',
+                                color: breaksByItem[r.item_id].some(b => b.type === 'PHANTOM_BULK') ? '#fca5a5' : 'var(--warning)',
+                                cursor: 'pointer',
+                                fontWeight: 600,
+                              }}
+                              title="Click to jump directly to the day this continuity break occurred"
+                            >
+                              {breaksByItem[r.item_id].some(b => b.type === 'PHANTOM_BULK') ? '🚨' : '⚠️'}{' '}
+                              {breaksByItem[r.item_id].length} break{breaksByItem[r.item_id].length > 1 ? 's' : ''} ({shortDate(breaksByItem[r.item_id][0].date)})
+                            </button>
+                          )}
                         </td>
                         <td className={styles.alignRight}>
                           <div className={styles.countCell}>
@@ -1422,8 +1689,21 @@ export function BRReport() {
                               : `${r.allowancePercent ?? 5}% of sales`}
                           </div>
                         </td>
-                        <td className={styles.alignRight} style={{ color: (r.overnight_change ?? 0) < -50 ? 'var(--warning)' : undefined }}>
+                        <td
+                          className={styles.alignRight}
+                          style={{
+                            color: breaksByItem[r.item_id]?.some(b => b.type === 'PHANTOM_BULK')
+                              ? 'var(--danger)'
+                              : (r.overnight_change ?? 0) < -50 || (r.overnight_change ?? 0) > 100
+                                ? 'var(--warning)'
+                                : undefined,
+                            fontWeight: breaksByItem[r.item_id]?.length ? 700 : undefined,
+                          }}
+                        >
                           {signedGrams(r.overnight_change)}
+                          {breaksByItem[r.item_id]?.some(b => b.type === 'PHANTOM_BULK') && (
+                            <div style={{ fontSize: '0.68rem', color: 'var(--danger)' }}>🚨 +bulk no inward</div>
+                          )}
                         </td>
                         <td className={styles.alignCenter}>
                           <span className={styles[st.cls]} title={st.help}>{st.label}</span>
@@ -1464,6 +1744,34 @@ export function BRReport() {
                         <td className={styles.stickyCol} style={{ fontWeight: 600 }}>
                           {r.flavour}
                           <div style={{ fontSize: '0.72rem', color: 'var(--text-secondary)' }}>{r.range_name}</div>
+                          {breaksByItem[r.item_id]?.length > 0 && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setDate(breaksByItem[r.item_id][0].date);
+                                setPeriod('1d');
+                              }}
+                              style={{
+                                marginTop: '0.25rem',
+                                fontSize: '0.68rem',
+                                padding: '0.15rem 0.4rem',
+                                borderRadius: '4px',
+                                border: breaksByItem[r.item_id].some(b => b.type === 'PHANTOM_BULK')
+                                  ? '1px solid rgba(239,68,68,0.45)'
+                                  : '1px solid rgba(245,158,11,0.45)',
+                                background: breaksByItem[r.item_id].some(b => b.type === 'PHANTOM_BULK')
+                                  ? 'rgba(239,68,68,0.12)'
+                                  : 'rgba(245,158,11,0.12)',
+                                color: breaksByItem[r.item_id].some(b => b.type === 'PHANTOM_BULK') ? '#fca5a5' : 'var(--warning)',
+                                cursor: 'pointer',
+                                fontWeight: 600,
+                              }}
+                              title="Click to jump directly to the day this continuity break occurred"
+                            >
+                              {breaksByItem[r.item_id].some(b => b.type === 'PHANTOM_BULK') ? '🚨' : '⚠️'}{' '}
+                              {breaksByItem[r.item_id].length} break{breaksByItem[r.item_id].length > 1 ? 's' : ''} ({shortDate(breaksByItem[r.item_id][0].date)})
+                            </button>
+                          )}
                         </td>
                         <td className={styles.alignRight}>
                           <div className={styles.countCell}>

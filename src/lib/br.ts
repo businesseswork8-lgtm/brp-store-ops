@@ -283,3 +283,178 @@ export async function repairLateNightBRCounts(supabase: any, storeId: string): P
     return false;
   }
 }
+
+export type OvernightBreakType = 'PHANTOM_BULK' | 'OVERNIGHT_GAIN' | 'OVERNIGHT_DROP';
+
+export type OvernightBreak = {
+  date: string;
+  prevDate: string;
+  item_id: string;
+  flavour: string;
+  type: OvernightBreakType;
+  prevUnopened: number;
+  currUnopened: number;
+  boxDiff: number;
+  prevOpenGross: number;
+  currOpenGross: number;
+  prevGrams: number;
+  currGrams: number;
+  gramDiff: number;
+  inwardBoxes: number;
+  inwardGrams: number;
+};
+
+/**
+ * Scan day-to-day transitions (prevDate closing -> date opening) within [fromDate, toDate]
+ * and flag continuity breaks:
+ * - PHANTOM_BULK: Opening has more packed/unopened boxes than previous night's closing without matching Stock Inward.
+ * - OVERNIGHT_GAIN: Opening net grams jumped > 100 g over previous closing without matching Stock Inward.
+ * - OVERNIGHT_DROP: Opening net grams dropped > 50 g below previous closing.
+ */
+export function detectOvernightBreaks(opts: {
+  counts: Array<{
+    item_id: string;
+    count_date: string;
+    session: string;
+    unopened_boxes: number | null;
+    open_box_gross?: number | null;
+    grams: number | null;
+  }>;
+  deliveries: Array<{
+    item_id: string;
+    entry_date: string;
+    boxes?: number | null;
+    quantity?: number | null;
+    movement?: string | null;
+  }>;
+  flavourNames: Record<string, string>;
+  fromDate: string;
+  toDate: string;
+}): OvernightBreak[] {
+  const { counts, deliveries, flavourNames, fromDate, toDate } = opts;
+
+  const closingByKey = new Map<string, (typeof counts)[number]>();
+  const openingsInRange: Array<(typeof counts)[number]> = [];
+
+  for (const c of counts) {
+    if (c.session === 'closing') {
+      closingByKey.set(`${c.item_id}:${c.count_date}`, c);
+    } else if (c.session === 'opening' && c.count_date >= fromDate && c.count_date <= toDate) {
+      openingsInRange.push(c);
+    }
+  }
+
+  const inwardByKey = new Map<string, { boxes: number; grams: number }>();
+  for (const d of deliveries) {
+    if (d.movement === 'out') continue;
+    const key = `${d.item_id}:${d.entry_date}`;
+    const prev = inwardByKey.get(key) || { boxes: 0, grams: 0 };
+    prev.boxes += Number(d.boxes) || 0;
+    prev.grams += Number(d.quantity) || 0;
+    inwardByKey.set(key, prev);
+  }
+
+  const prevYmd = (ymd: string): string => {
+    const dt = new Date(ymd + 'T00:00:00Z');
+    dt.setUTCDate(dt.getUTCDate() - 1);
+    return dt.toISOString().slice(0, 10);
+  };
+
+  const breaks: OvernightBreak[] = [];
+
+  for (const op of openingsInRange) {
+    const prevDate = prevYmd(op.count_date);
+    const prevCl = closingByKey.get(`${op.item_id}:${prevDate}`);
+    if (!prevCl) continue;
+
+    const prevUnopened = Number(prevCl.unopened_boxes) || 0;
+    const currUnopened = Number(op.unopened_boxes) || 0;
+    const boxDiff = currUnopened - prevUnopened;
+
+    const prevGrams = Number(prevCl.grams) || 0;
+    const currGrams = Number(op.grams) || 0;
+    const gramDiff = currGrams - prevGrams;
+
+    const inward = inwardByKey.get(`${op.item_id}:${op.count_date}`) || { boxes: 0, grams: 0 };
+
+    let type: OvernightBreakType | null = null;
+    if (boxDiff > 0 && inward.boxes < boxDiff) {
+      type = 'PHANTOM_BULK';
+    } else if (gramDiff > 100 && inward.grams < gramDiff - 50) {
+      type = 'OVERNIGHT_GAIN';
+    } else if (gramDiff < -50) {
+      type = 'OVERNIGHT_DROP';
+    }
+
+    if (type) {
+      breaks.push({
+        date: op.count_date,
+        prevDate,
+        item_id: op.item_id,
+        flavour: flavourNames[op.item_id] || 'Unknown Flavour',
+        type,
+        prevUnopened,
+        currUnopened,
+        boxDiff,
+        prevOpenGross: Number(prevCl.open_box_gross) || 0,
+        currOpenGross: Number(op.open_box_gross) || 0,
+        prevGrams,
+        currGrams,
+        gramDiff,
+        inwardBoxes: inward.boxes,
+        inwardGrams: inward.grams,
+      });
+    }
+  }
+
+  const rank: Record<OvernightBreakType, number> = {
+    PHANTOM_BULK: 0,
+    OVERNIGHT_GAIN: 1,
+    OVERNIGHT_DROP: 2,
+  };
+
+  breaks.sort(
+    (a, b) =>
+      rank[a.type] - rank[b.type] ||
+      b.date.localeCompare(a.date) ||
+      Math.abs(b.gramDiff) - Math.abs(a.gramDiff)
+  );
+
+  return breaks;
+}
+
+export type CabinetSide = 'left' | 'right' | null;
+
+/**
+ * Deterministically picks `perSide` flavours from the Left side and `perSide` flavours
+ * from the Right side of the dipping cabinet for a given (storeId, date).
+ * Both Opening and Closing on the same day get the exact same spot-check flavours,
+ * rotating automatically every day.
+ */
+export function pickDailyTempSpotCheck<T extends { id: string; cabinet_side?: CabinetSide }>(
+  flavours: T[],
+  storeId: string,
+  date: string,
+  perSide = 2
+): Set<string> {
+  const hashStr = (s: string): number => {
+    let h = 2166136261;
+    for (let i = 0; i < s.length; i++) {
+      h ^= s.charCodeAt(i);
+      h = Math.imul(h, 16777619);
+    }
+    return h >>> 0;
+  };
+
+  const pickFromSide = (side: 'left' | 'right'): string[] => {
+    const pool = flavours.filter(f => f.cabinet_side === side);
+    if (pool.length <= perSide) return pool.map(f => f.id);
+    return [...pool]
+      .sort((a, b) => hashStr(`${storeId}:${date}:${side}:${a.id}`) - hashStr(`${storeId}:${date}:${side}:${b.id}`))
+      .slice(0, perSide)
+      .map(f => f.id);
+  };
+
+  return new Set([...pickFromSide('left'), ...pickFromSide('right')]);
+}
+
