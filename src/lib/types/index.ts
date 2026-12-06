@@ -40,6 +40,7 @@ export interface Profile {
 export interface StaffMember {
   id: string
   store_id: string
+  store_ids?: string[]
   name: string
   email?: string | null
   phone?: string | null

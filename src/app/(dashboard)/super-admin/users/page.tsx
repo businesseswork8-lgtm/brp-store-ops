@@ -2,6 +2,7 @@
 
 import React, { useState, useEffect } from 'react';
 import { createClient } from '@/lib/supabase/client';
+import { getStaffStoreIds } from '@/lib/staff';
 import styles from './users.module.css';
 
 interface Brand {
@@ -25,6 +26,7 @@ interface StaffMember {
   id: string;
   name: string;
   store_id: string;
+  store_ids?: string[];
   is_active: boolean;
   created_at: string;
   stores?: { name: string; code: string };
@@ -44,6 +46,7 @@ interface UserProfile {
 export default function UserAndStaffManagementPage() {
   const [supabase] = useState(() => createClient());
   const [myId, setMyId] = useState<string | null>(null);
+  const [myProfile, setMyProfile] = useState<{ id: string; role: string; can_edit?: boolean; store_access?: string[] | null } | null>(null);
 
   const [activeTab, setActiveTab] = useState<'staff' | 'users' | 'stores'>('staff');
   const [brands, setBrands] = useState<Brand[]>([]);
@@ -51,6 +54,9 @@ export default function UserAndStaffManagementPage() {
   const [staffList, setStaffList] = useState<StaffMember[]>([]);
   const [userProfiles, setUserProfiles] = useState<UserProfile[]>([]);
   const [loading, setLoading] = useState(true);
+
+  const isSuperAdmin = myProfile?.role === 'super_admin';
+  const canManageStaff = isSuperAdmin || (myProfile?.role === 'admin' && Boolean(myProfile?.can_edit));
 
   // Search filter
   const [search, setSearch] = useState('');
@@ -60,14 +66,15 @@ export default function UserAndStaffManagementPage() {
   const [isAddingStaff, setIsAddingStaff] = useState(false);
   const [newStaff, setNewStaff] = useState({
     name: '',
-    store_id: '',
+    store_ids: [] as string[],
   });
 
   // Staff Member Edit Mode
   const [editingStaffId, setEditingStaffId] = useState<string | null>(null);
-  const [editStaffForm, setEditStaffForm] = useState<{ name: string; store_id: string }>({
+  const [editStaffForm, setEditStaffForm] = useState<{ name: string; store_ids: string[]; hiddenStoreIds: string[] }>({
     name: '',
-    store_id: '',
+    store_ids: [],
+    hiddenStoreIds: [],
   });
 
   // User Profile Add Form
@@ -120,11 +127,33 @@ export default function UserAndStaffManagementPage() {
     const { data: { user } } = await supabase.auth.getUser();
     setMyId(user?.id || null);
 
-    const [brandsRes, storesRes, staffRes, profilesRes] = await Promise.all([
-      supabase.from('brands').select('id, name, code').order('name'),
+    let currentProfile: { id: string; role: string; can_edit?: boolean; store_access?: string[] | null } | null = null;
+    if (user) {
+      const { data: prof } = await supabase
+        .from('profiles')
+        .select('id, role, can_edit, store_access')
+        .eq('id', user.id)
+        .single();
+      if (prof) {
+        currentProfile = prof;
+        setMyProfile(prof);
+        if (prof.role !== 'super_admin') {
+          setActiveTab('staff');
+        }
+      }
+    }
+
+    const superAdmin = currentProfile?.role === 'super_admin';
+
+    const [storesRes, staffRes, brandsRes, profilesRes] = await Promise.all([
       supabase.from('stores').select('id, brand_id, name, code, location, rista_branch_name, is_active, brands(name)').order('name'),
       supabase.from('staff_members').select('*, stores(name, code)').order('name'),
-      supabase.from('profiles').select('*').order('created_at', { ascending: false }),
+      superAdmin
+        ? supabase.from('brands').select('id, name, code').order('name')
+        : Promise.resolve({ data: null }),
+      superAdmin
+        ? supabase.from('profiles').select('*').order('created_at', { ascending: false })
+        : Promise.resolve({ data: null }),
     ]);
 
     if (brandsRes.data) {
@@ -135,30 +164,76 @@ export default function UserAndStaffManagementPage() {
     }
     if (storesRes.data) {
       setStores(storesRes.data as unknown as Store[]);
-      if (storesRes.data.length > 0 && !newStaff.store_id) {
-        setNewStaff(prev => ({ ...prev, store_id: storesRes.data[0].id }));
+      if (storesRes.data.length > 0) {
+        setNewStaff(prev => ({
+          ...prev,
+          store_ids: prev.store_ids.length > 0 ? prev.store_ids : [storesRes.data[0].id],
+        }));
       }
     }
-    if (staffRes.data) setStaffList(staffRes.data as any);
-    if (profilesRes.data) setUserProfiles(profilesRes.data as any);
+    if (staffRes.data) setStaffList(staffRes.data as StaffMember[]);
+    if (profilesRes.data) setUserProfiles(profilesRes.data as UserProfile[]);
 
     setLoading(false);
   }
 
   // --- STAFF MEMBER HANDLERS ---
+  function toggleNewStaffStore(storeId: string) {
+    setNewStaff(prev => {
+      const exists = prev.store_ids.includes(storeId);
+      return {
+        ...prev,
+        store_ids: exists
+          ? prev.store_ids.filter(id => id !== storeId)
+          : [...prev.store_ids, storeId],
+      };
+    });
+  }
+
+  function toggleEditStaffStore(storeId: string) {
+    setEditStaffForm(prev => {
+      const exists = prev.store_ids.includes(storeId);
+      return {
+        ...prev,
+        store_ids: exists
+          ? prev.store_ids.filter(id => id !== storeId)
+          : [...prev.store_ids, storeId],
+      };
+    });
+  }
+
   async function handleCreateStaff(e: React.FormEvent) {
     e.preventDefault();
-    if (!newStaff.name || !newStaff.store_id) return;
+    const trimmedName = newStaff.name.trim();
+    if (!trimmedName) return;
+    if (newStaff.store_ids.length === 0) {
+      alert('Please select at least one store for this staff member.');
+      return;
+    }
 
-    const { error } = await supabase.from('staff_members').insert({
-      name: newStaff.name.trim(),
-      store_id: newStaff.store_id,
+    let { error } = await supabase.from('staff_members').insert({
+      name: trimmedName,
+      store_id: newStaff.store_ids[0],
+      store_ids: newStaff.store_ids,
       is_active: true,
     });
 
+    // Fallback if migration 045_staff_multi_store.sql hasn't been applied yet
+    if (error && /store_ids/i.test(error.message)) {
+      if (newStaff.store_ids.length > 1) {
+        alert('Multi-store staff assignment requires running database migration 045_staff_multi_store.sql in Supabase first.');
+        return;
+      }
+      ({ error } = await supabase.from('staff_members').insert({
+        name: trimmedName,
+        store_id: newStaff.store_ids[0],
+        is_active: true,
+      }));
+    }
+
     if (!error) {
       setIsAddingStaff(false);
-      setNewStaff({ name: '', store_id: stores[0]?.id || '' });
+      setNewStaff({ name: '', store_ids: stores[0]?.id ? [stores[0].id] : [] });
       fetchData();
     } else {
       alert('Error adding staff member: ' + error.message);
@@ -187,13 +262,40 @@ export default function UserAndStaffManagementPage() {
   }
 
   async function handleSaveStaffEdit(staffId: string) {
-    const { error } = await supabase
+    const trimmedName = editStaffForm.name.trim();
+    if (!trimmedName) {
+      alert('Staff name is required.');
+      return;
+    }
+    const finalStoreIds = Array.from(new Set([...editStaffForm.store_ids, ...editStaffForm.hiddenStoreIds]));
+    if (finalStoreIds.length === 0) {
+      alert('A staff member must be assigned to at least one store.');
+      return;
+    }
+
+    let { error } = await supabase
       .from('staff_members')
       .update({
-        name: editStaffForm.name.trim(),
-        store_id: editStaffForm.store_id,
+        name: trimmedName,
+        store_id: finalStoreIds[0],
+        store_ids: finalStoreIds,
       })
       .eq('id', staffId);
+
+    // Fallback if migration 045_staff_multi_store.sql hasn't been applied yet
+    if (error && /store_ids/i.test(error.message)) {
+      if (finalStoreIds.length > 1) {
+        alert('Multi-store staff assignment requires running database migration 045_staff_multi_store.sql in Supabase first.');
+        return;
+      }
+      ({ error } = await supabase
+        .from('staff_members')
+        .update({
+          name: trimmedName,
+          store_id: finalStoreIds[0],
+        })
+        .eq('id', staffId));
+    }
 
     if (!error) {
       setEditingStaffId(null);
@@ -365,7 +467,7 @@ export default function UserAndStaffManagementPage() {
 
   const filteredStaff = staffList.filter(s => {
     const matchesSearch = s.name.toLowerCase().includes(search.toLowerCase());
-    const matchesStore = selectedStoreFilter === 'all' || s.store_id === selectedStoreFilter;
+    const matchesStore = selectedStoreFilter === 'all' || getStaffStoreIds(s).includes(selectedStoreFilter);
     return matchesSearch && matchesStore;
   });
 
@@ -387,25 +489,33 @@ export default function UserAndStaffManagementPage() {
     <div className={styles.container}>
       <div className={styles.header}>
         <div>
-          <h1 className={styles.title}>User & Store Staff Management Console</h1>
+          <h1 className={styles.title}>
+            {isSuperAdmin ? 'User & Store Staff Management Console' : 'Store Staff Management'}
+          </h1>
           <p style={{ color: 'var(--text-secondary)' }}>
-            Manage store staff roster, register system login accounts, and configure stores and Rista branch mappings
+            {isSuperAdmin
+              ? 'Manage store staff roster (single or multi-store), register system login accounts, and configure stores and Rista branch mappings'
+              : canManageStaff
+                ? 'Manage store staff roster and assign staff members to one or more stores'
+                : 'View store staff roster and their assigned stores (read-only)'}
           </p>
         </div>
         <div>
           {activeTab === 'staff' ? (
-            <button className={styles.primaryButton} onClick={() => setIsAddingStaff(!isAddingStaff)}>
-              {isAddingStaff ? 'Cancel' : '+ Add Store Staff Member'}
-            </button>
-          ) : activeTab === 'users' ? (
+            canManageStaff && (
+              <button className={styles.primaryButton} onClick={() => setIsAddingStaff(!isAddingStaff)}>
+                {isAddingStaff ? 'Cancel' : '+ Add Store Staff Member'}
+              </button>
+            )
+          ) : isSuperAdmin && activeTab === 'users' ? (
             <button className={styles.primaryButton} onClick={() => setIsAddingUser(!isAddingUser)}>
               {isAddingUser ? 'Cancel' : '+ Register System User Account'}
             </button>
-          ) : (
+          ) : isSuperAdmin ? (
             <button className={styles.primaryButton} onClick={() => setIsAddingStore(!isAddingStore)}>
               {isAddingStore ? 'Cancel' : '+ Add Store'}
             </button>
-          )}
+          ) : null}
         </div>
       </div>
 
@@ -427,43 +537,47 @@ export default function UserAndStaffManagementPage() {
           🧑‍🍳 Store Staff Members ({staffList.length})
         </button>
 
-        <button
-          style={{
-            padding: '0.75rem 1.5rem',
-            background: 'none',
-            border: 'none',
-            borderBottom: activeTab === 'users' ? '3px solid var(--accent-primary)' : '3px solid transparent',
-            color: activeTab === 'users' ? 'var(--accent-primary)' : 'var(--text-secondary)',
-            fontWeight: 600,
-            fontSize: '1rem',
-            cursor: 'pointer',
-          }}
-          onClick={() => setActiveTab('users')}
-        >
-          🔐 Login Profiles & Permissions ({userProfiles.length})
-        </button>
+        {isSuperAdmin && (
+          <>
+            <button
+              style={{
+                padding: '0.75rem 1.5rem',
+                background: 'none',
+                border: 'none',
+                borderBottom: activeTab === 'users' ? '3px solid var(--accent-primary)' : '3px solid transparent',
+                color: activeTab === 'users' ? 'var(--accent-primary)' : 'var(--text-secondary)',
+                fontWeight: 600,
+                fontSize: '1rem',
+                cursor: 'pointer',
+              }}
+              onClick={() => setActiveTab('users')}
+            >
+              🔐 Login Profiles & Permissions ({userProfiles.length})
+            </button>
 
-        <button
-          style={{
-            padding: '0.75rem 1.5rem',
-            background: 'none',
-            border: 'none',
-            borderBottom: activeTab === 'stores' ? '3px solid var(--accent-primary)' : '3px solid transparent',
-            color: activeTab === 'stores' ? 'var(--accent-primary)' : 'var(--text-secondary)',
-            fontWeight: 600,
-            fontSize: '1rem',
-            cursor: 'pointer',
-          }}
-          onClick={() => setActiveTab('stores')}
-        >
-          🏬 Stores ({stores.length})
-        </button>
+            <button
+              style={{
+                padding: '0.75rem 1.5rem',
+                background: 'none',
+                border: 'none',
+                borderBottom: activeTab === 'stores' ? '3px solid var(--accent-primary)' : '3px solid transparent',
+                color: activeTab === 'stores' ? 'var(--accent-primary)' : 'var(--text-secondary)',
+                fontWeight: 600,
+                fontSize: '1rem',
+                cursor: 'pointer',
+              }}
+              onClick={() => setActiveTab('stores')}
+            >
+              🏬 Stores ({stores.length})
+            </button>
+          </>
+        )}
       </div>
 
       {/* --- TAB 1: STORE STAFF MEMBERS --- */}
       {activeTab === 'staff' && (
         <>
-          {isAddingStaff && (
+          {isAddingStaff && canManageStaff && (
             <form className={styles.card} onSubmit={handleCreateStaff} style={{ marginBottom: '1.5rem' }}>
               <h3 style={{ margin: '0 0 1rem 0' }}>Add New Store Staff Member</h3>
               <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: '1rem' }}>
@@ -478,22 +592,49 @@ export default function UserAndStaffManagementPage() {
                     style={{ width: '100%', padding: '0.75rem', borderRadius: '8px', background: 'var(--bg-secondary)', border: '1px solid var(--border-color)', color: 'var(--text-primary)' }}
                   />
                 </div>
+              </div>
 
-                <div>
-                  <label style={{ display: 'block', fontSize: '0.85rem', marginBottom: '0.3rem' }}>Assigned Store *</label>
-                  <select
-                    value={newStaff.store_id}
-                    onChange={e => setNewStaff({ ...newStaff, store_id: e.target.value })}
-                    style={{ width: '100%', padding: '0.75rem', borderRadius: '8px', background: 'var(--bg-secondary)', border: '1px solid var(--border-color)', color: 'var(--text-primary)' }}
-                  >
-                    {stores.map(s => (
-                      <option key={s.id} value={s.id}>{s.name} ({s.code}){!s.is_active ? ' (Paused)' : ''}</option>
-                    ))}
-                  </select>
+              <div style={{ marginTop: '1rem' }}>
+                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: '0.5rem', marginBottom: '0.5rem' }}>
+                  <label style={{ fontSize: '0.85rem', color: 'var(--text-secondary)' }}>
+                    Assigned Stores * (select one or more):
+                  </label>
+                  {stores.length > 1 && (
+                    <div style={{ display: 'flex', gap: '0.5rem' }}>
+                      <button
+                        type="button"
+                        className={styles.btnSecondary}
+                        style={{ padding: '0.2rem 0.5rem', fontSize: '0.75rem' }}
+                        onClick={() => setNewStaff(prev => ({ ...prev, store_ids: stores.map(s => s.id) }))}
+                      >
+                        Select all
+                      </button>
+                      <button
+                        type="button"
+                        className={styles.btnSecondary}
+                        style={{ padding: '0.2rem 0.5rem', fontSize: '0.75rem' }}
+                        onClick={() => setNewStaff(prev => ({ ...prev, store_ids: [] }))}
+                      >
+                        Clear
+                      </button>
+                    </div>
+                  )}
+                </div>
+                <div style={{ display: 'flex', gap: '1rem', flexWrap: 'wrap' }}>
+                  {stores.map(s => (
+                    <label key={s.id} style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', cursor: 'pointer' }}>
+                      <input
+                        type="checkbox"
+                        checked={newStaff.store_ids.includes(s.id)}
+                        onChange={() => toggleNewStaffStore(s.id)}
+                      />
+                      {s.name} ({s.code}){!s.is_active ? ' (Paused)' : ''}
+                    </label>
+                  ))}
                 </div>
               </div>
 
-              <button type="submit" className={styles.primaryButton} style={{ marginTop: '1rem' }}>
+              <button type="submit" className={styles.primaryButton} style={{ marginTop: '1.25rem' }}>
                 Save Staff Member
               </button>
             </form>
@@ -530,92 +671,128 @@ export default function UserAndStaffManagementPage() {
                 <thead>
                   <tr>
                     <th>Staff Name</th>
-                    <th>Assigned Store</th>
+                    <th>Assigned Stores</th>
                     <th>Status</th>
-                    <th>Actions</th>
+                    {canManageStaff && <th>Actions</th>}
                   </tr>
                 </thead>
                 <tbody>
                   {filteredStaff.length === 0 ? (
                     <tr>
-                      <td colSpan={4} style={{ textAlign: 'center', padding: '2rem', color: 'var(--text-secondary)' }}>
-                        No staff members found. Click "+ Add Store Staff Member" to add store workers.
+                      <td colSpan={canManageStaff ? 4 : 3} style={{ textAlign: 'center', padding: '2rem', color: 'var(--text-secondary)' }}>
+                        No staff members found.{canManageStaff ? ' Click "+ Add Store Staff Member" to add store workers.' : ''}
                       </td>
                     </tr>
                   ) : (
-                    filteredStaff.map((staff: any) => (
-                      <tr key={staff.id}>
-                        <td style={{ fontWeight: 600 }}>
-                          {editingStaffId === staff.id ? (
-                            <input
-                              type="text"
-                              value={editStaffForm.name}
-                              onChange={e => setEditStaffForm({ ...editStaffForm, name: e.target.value })}
-                              style={{ padding: '0.4rem', borderRadius: '6px', border: '1px solid var(--border-color)', background: 'var(--bg-secondary)', color: 'var(--text-primary)' }}
-                            />
-                          ) : (
-                            staff.name
+                    filteredStaff.map((staff: StaffMember) => {
+                      const assignedIds = getStaffStoreIds(staff);
+                      const visibleStoreIdSet = new Set(stores.map(s => s.id));
+                      const visibleAssigned = assignedIds.filter(id => visibleStoreIdSet.has(id));
+                      const hiddenCount = assignedIds.length - visibleAssigned.length;
+
+                      return (
+                        <tr key={staff.id}>
+                          <td style={{ fontWeight: 600 }}>
+                            {editingStaffId === staff.id ? (
+                              <input
+                                type="text"
+                                value={editStaffForm.name}
+                                onChange={e => setEditStaffForm({ ...editStaffForm, name: e.target.value })}
+                                style={{ padding: '0.4rem', borderRadius: '6px', border: '1px solid var(--border-color)', background: 'var(--bg-secondary)', color: 'var(--text-primary)' }}
+                              />
+                            ) : (
+                              staff.name
+                            )}
+                          </td>
+                          <td>
+                            {editingStaffId === staff.id ? (
+                              <div style={{ display: 'flex', flexDirection: 'column', gap: '0.3rem' }}>
+                                {stores.map(s => (
+                                  <label key={s.id} style={{ display: 'flex', alignItems: 'center', gap: '0.4rem', fontSize: '0.85rem', cursor: 'pointer' }}>
+                                    <input
+                                      type="checkbox"
+                                      checked={editStaffForm.store_ids.includes(s.id)}
+                                      onChange={() => toggleEditStaffStore(s.id)}
+                                    />
+                                    {s.name}{!s.is_active ? ' (Paused)' : ''}
+                                  </label>
+                                ))}
+                                {editStaffForm.hiddenStoreIds.length > 0 && (
+                                  <span style={{ fontSize: '0.75rem', color: 'var(--text-secondary)', marginTop: '0.2rem' }}>
+                                    + {editStaffForm.hiddenStoreIds.length} other store{editStaffForm.hiddenStoreIds.length > 1 ? 's' : ''} (preserved)
+                                  </span>
+                                )}
+                              </div>
+                            ) : (
+                              <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.3rem' }}>
+                                {visibleAssigned.length > 0 ? (
+                                  visibleAssigned.map(sId => {
+                                    const st = stores.find(s => s.id === sId);
+                                    return (
+                                      <span key={sId} className={styles.storeBadge}>
+                                        {st ? `${st.name}${!st.is_active ? ' (Paused)' : ''}` : sId}
+                                      </span>
+                                    );
+                                  })
+                                ) : (
+                                  <span className={styles.storeBadge}>{staff.stores?.name || 'Assigned Store'}</span>
+                                )}
+                                {hiddenCount > 0 && (
+                                  <span className={styles.storeBadge} style={{ opacity: 0.75 }}>
+                                    +{hiddenCount} other store{hiddenCount > 1 ? 's' : ''}
+                                  </span>
+                                )}
+                              </div>
+                            )}
+                          </td>
+                          <td>
+                            <span className={staff.is_active ? styles.roleSuperAdmin : styles.roleStore}>
+                              {staff.is_active ? '✓ Active' : 'Inactive'}
+                            </span>
+                          </td>
+                          {canManageStaff && (
+                            <td>
+                              {editingStaffId === staff.id ? (
+                                <div style={{ display: 'flex', gap: '0.5rem' }}>
+                                  <button className={styles.btn} onClick={() => handleSaveStaffEdit(staff.id)}>
+                                    Save
+                                  </button>
+                                  <button className={styles.btnSecondary} onClick={() => setEditingStaffId(null)}>
+                                    Cancel
+                                  </button>
+                                </div>
+                              ) : (
+                                <div style={{ display: 'flex', gap: '0.5rem' }}>
+                                  <button
+                                    className={styles.btnSecondary}
+                                    onClick={() => {
+                                      setEditingStaffId(staff.id);
+                                      setEditStaffForm({
+                                        name: staff.name,
+                                        store_ids: visibleAssigned,
+                                        hiddenStoreIds: assignedIds.filter(id => !visibleStoreIdSet.has(id)),
+                                      });
+                                    }}
+                                  >
+                                    Edit
+                                  </button>
+                                  <button className={styles.btnSecondary} onClick={() => handleToggleStaffActive(staff)}>
+                                    {staff.is_active ? 'Deactivate' : 'Activate'}
+                                  </button>
+                                  <button
+                                    className={styles.btnSecondary}
+                                    style={{ color: '#dc2626', borderColor: '#fecaca' }}
+                                    onClick={() => handleDeleteStaff(staff)}
+                                  >
+                                    Delete
+                                  </button>
+                                </div>
+                              )}
+                            </td>
                           )}
-                        </td>
-                        <td>
-                          {editingStaffId === staff.id ? (
-                            <select
-                              value={editStaffForm.store_id}
-                              onChange={e => setEditStaffForm({ ...editStaffForm, store_id: e.target.value })}
-                              style={{ padding: '0.4rem', borderRadius: '6px', border: '1px solid var(--border-color)', background: 'var(--bg-secondary)', color: 'var(--text-primary)' }}
-                            >
-                              {stores.map(s => (
-                                <option key={s.id} value={s.id}>{s.name}{!s.is_active ? ' (Paused)' : ''}</option>
-                              ))}
-                            </select>
-                          ) : (
-                            <span className={styles.storeBadge}>{staff.stores?.name || 'Assigned Store'}</span>
-                          )}
-                        </td>
-                        <td>
-                          <span className={staff.is_active ? styles.roleSuperAdmin : styles.roleStore}>
-                            {staff.is_active ? '✓ Active' : 'Inactive'}
-                          </span>
-                        </td>
-                        <td>
-                          {editingStaffId === staff.id ? (
-                            <div style={{ display: 'flex', gap: '0.5rem' }}>
-                              <button className={styles.btn} onClick={() => handleSaveStaffEdit(staff.id)}>
-                                Save
-                              </button>
-                              <button className={styles.btnSecondary} onClick={() => setEditingStaffId(null)}>
-                                Cancel
-                              </button>
-                            </div>
-                          ) : (
-                            <div style={{ display: 'flex', gap: '0.5rem' }}>
-                              <button
-                                className={styles.btnSecondary}
-                                onClick={() => {
-                                  setEditingStaffId(staff.id);
-                                  setEditStaffForm({
-                                    name: staff.name,
-                                    store_id: staff.store_id,
-                                  });
-                                }}
-                              >
-                                Edit
-                              </button>
-                              <button className={styles.btnSecondary} onClick={() => handleToggleStaffActive(staff)}>
-                                {staff.is_active ? 'Deactivate' : 'Activate'}
-                              </button>
-                              <button
-                                className={styles.btnSecondary}
-                                style={{ color: '#dc2626', borderColor: '#fecaca' }}
-                                onClick={() => handleDeleteStaff(staff)}
-                              >
-                                Delete
-                              </button>
-                            </div>
-                          )}
-                        </td>
-                      </tr>
-                    ))
+                        </tr>
+                      );
+                    })
                   )}
                 </tbody>
               </table>
@@ -626,7 +803,7 @@ export default function UserAndStaffManagementPage() {
 
 
       {/* --- TAB 2: SYSTEM LOGIN PROFILES --- */}
-      {activeTab === 'users' && (
+      {isSuperAdmin && activeTab === 'users' && (
         <>
           {isAddingUser && (
             <form className={styles.card} onSubmit={handleCreateUser} style={{ marginBottom: '1.5rem' }}>
@@ -900,7 +1077,7 @@ export default function UserAndStaffManagementPage() {
       )}
 
       {/* --- TAB 3: STORES --- */}
-      {activeTab === 'stores' && (
+      {isSuperAdmin && activeTab === 'stores' && (
         <>
           {isAddingStore && (
             <form className={styles.card} onSubmit={handleCreateStore} style={{ marginBottom: '1.5rem' }}>

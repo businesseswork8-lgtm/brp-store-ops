@@ -9,6 +9,7 @@ import { BoxEntry, boxEntryEmpty, boxNet, EMPTY_BOX_GRAMS, FULL_BOX_GRAMS } from
 import { Session, CabinetSide, grams, pickDailyTempSpotCheck, repairLateNightBRCounts } from '@/lib/br';
 import { StockTabs } from '@/components/store/StockTabs';
 import { CabinetPlanogram } from '@/components/store/CabinetPlanogram';
+import { fetchStoreStaff } from '@/lib/staff';
 
 type Flavour = {
   id: string; name: string; tare_grams: number; full_box_grams: number | null;
@@ -73,8 +74,8 @@ export function BRCount() {
     }
 
     await repairLateNightBRCounts(supabase, store.id);
-    const [{ data: st }, { data: rows }, { data: counts }, { data: inwardRows }] = await Promise.all([
-      supabase.from('staff_members').select('id, name').eq('store_id', store.id).eq('is_active', true).order('name'),
+    const [st, { data: rows }, { data: counts }, { data: inwardRows }] = await Promise.all([
+      fetchStoreStaff(supabase, store.id),
       supabase.from('items')
         .select('id, name, tare_grams, full_box_grams, cabinet_side, cabinet_slot, item_categories!inner(brand_id, is_flavour, name, sort_order)')
         .eq('is_active', true).eq('item_categories.brand_id', store.brand_id).eq('item_categories.is_flavour', true)

@@ -71,7 +71,8 @@ export async function updateSession(request: NextRequest) {
       path === '/super-admin' ||
       path === '/super-admin/stock-report' ||
       path === '/super-admin/items' ||
-      path === '/super-admin/flavours'
+      path === '/super-admin/flavours' ||
+      path === '/super-admin/users'
     )) ||
     (profile.role === 'store' && path.startsWith('/store'))
 

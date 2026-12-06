@@ -6,6 +6,7 @@ import styles from '../store.module.css';
 import { DENOMINATIONS, DailyCashTransaction } from '@/lib/types';
 import { canEditStore, useActiveStore } from '@/lib/hooks/useActiveStore';
 import { istDate, addDays, displayDate, shortDate, formatDateTime, formatTime } from '@/lib/dates';
+import { fetchStoreStaff } from '@/lib/staff';
 
 type StaffMember = { id: string; name: string };
 
@@ -221,14 +222,14 @@ export default function CashTallyPage() {
     }
     const activeMode = tab === 'history' ? 'evening' : tab;
     const [
-      { data: staff },
+      staff,
       { data: tally },
       { data: morningTally },
       { data: eveningTally },
       { data: txs },
       { data: salesSummary },
     ] = await Promise.all([
-      supabase.from('staff_members').select('id, name').eq('store_id', store.id).eq('is_active', true).order('name'),
+      fetchStoreStaff(supabase, store.id),
       supabase.from('daily_cash_tally').select('*')
         .eq('store_id', store.id).eq('entry_date', selectedDate).eq('tally_type', activeMode).maybeSingle(),
       supabase.from('daily_cash_tally').select('total_amount')

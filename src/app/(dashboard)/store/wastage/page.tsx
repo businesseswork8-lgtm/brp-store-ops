@@ -7,6 +7,7 @@ import { useActiveStore } from '@/lib/hooks/useActiveStore';
 import { grams, isBRStore } from '@/lib/br';
 import { istDate } from '@/lib/dates';
 import { displayUnit, fromDisplay, toDisplay } from '@/lib/stock/units';
+import { fetchStoreStaff } from '@/lib/staff';
 import styles from '../store.module.css';
 import { WASTAGE_REASONS } from '@/lib/types';
 
@@ -82,8 +83,8 @@ export default function WastageLogPage() {
       setTodayDate(activeDate);
       setForm({ item_id: '', quantity_wasted: '', reason: '', reason_notes: '', staff_member_id: '' });
     }
-    const [{ data: staffData }, { data: itemsData }] = await Promise.all([
-      supabase.from('staff_members').select('id, name').eq('store_id', store.id).eq('is_active', true).order('name'),
+    const [staffData, { data: itemsData }] = await Promise.all([
+      fetchStoreStaff(supabase, store.id),
       // Only this store's brand
       supabase.from('items')
         .select('id, name, uom, rista_unit, item_categories!inner(brand_id, is_flavour)')

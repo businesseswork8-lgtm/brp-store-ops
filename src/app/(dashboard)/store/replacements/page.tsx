@@ -5,6 +5,7 @@ import { useActiveStore } from '@/lib/hooks/useActiveStore';
 import { isBRStore } from '@/lib/br';
 import { istDate } from '@/lib/dates';
 import { displayUnit, fromDisplay, toDisplay } from '@/lib/stock/units';
+import { fetchStoreStaff } from '@/lib/staff';
 import styles from '../store.module.css';
 
 type StaffMember = { id: string; name: string };
@@ -48,19 +49,14 @@ export default function StoreReplacementsPage() {
     if (!store) return;
     setLoading(true);
     try {
-      const [{ data: itemData }, { data: staffData }, { data: logData }] = await Promise.all([
+      const [{ data: itemData }, staffData, { data: logData }] = await Promise.all([
         supabase
           .from('items')
           .select('id, name, uom, rista_unit, item_categories!inner(brand_id, is_flavour)')
           .eq('is_active', true)
           .eq('item_categories.brand_id', store.brand_id)
           .order('name'),
-        supabase
-          .from('staff_members')
-          .select('id, name')
-          .eq('store_id', store.id)
-          .eq('is_active', true)
-          .order('name'),
+        fetchStoreStaff(supabase, store.id),
         supabase
           .from('daily_wastage_log')
           .select('id, item_id, quantity_wasted, reason_notes, entry_date, items(name, uom, rista_unit), staff_members(name)')

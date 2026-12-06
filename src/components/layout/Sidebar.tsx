@@ -39,6 +39,7 @@ const overviewLinks: NavLink[] = [
 ];
 const itemsLink: NavLink = { href: '/super-admin/items', label: 'Items & Products', icon: '🧾', also: ['/super-admin/flavours'] };
 const usersLink: NavLink = { href: '/super-admin/users', label: 'Staff & Logins', icon: '👤' };
+const adminStaffLink: NavLink = { href: '/super-admin/users', label: 'Staff', icon: '👤' };
 
 function groupsForRole(role: Profile['role'], canEdit: boolean) {
   if (role === 'super_admin') {
@@ -52,7 +53,7 @@ function groupsForRole(role: Profile['role'], canEdit: boolean) {
     return [
       { group: 'Overview', links: canEdit ? [overviewLinks[0], liveAuditLink, ...overviewLinks.slice(1)] : overviewLinks },
       ...(canEdit ? [{ group: 'Store Work', links: storeLinks.filter(l => l.href !== '/store/eod-report') }] : []),
-      { group: 'Settings', links: [itemsLink] },
+      { group: 'Settings', links: [itemsLink, adminStaffLink] },
     ];
   }
   return [{ group: 'Store Work', links: storeLinks }];

@@ -9,6 +9,7 @@ import { canEditStore, useActiveStore } from '@/lib/hooks/useActiveStore';
 import { istDate, displayDate, shortDate, formatTime } from '@/lib/dates';
 import { isBRStore } from '@/lib/br';
 import { FULL_BOX_GRAMS } from '@/lib/icecream';
+import { fetchStoreStaff } from '@/lib/staff';
 
 const MOVES = [
   { v: 'received', label: 'Received from warehouse' },
@@ -160,8 +161,8 @@ export default function DeliveriesPage() {
       setEditItem(null);
       setCustomNewDate('');
     }
-    const [{ data: st }, { data: itemRows }] = await Promise.all([
-      supabase.from('staff_members').select('id, name').eq('store_id', store.id).eq('is_active', true).order('name'),
+    const [st, { data: itemRows }] = await Promise.all([
+      fetchStoreStaff(supabase, store.id),
       supabase.from('items')
         .select('id, name, uom, tare_grams, full_box_grams, rista_unit, item_categories!inner(brand_id, is_flavour, name)')
         .eq('is_active', true)

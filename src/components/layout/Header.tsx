@@ -30,10 +30,13 @@ const NO_STORE_PICKER = ['/super-admin', '/super-admin/items', '/super-admin/use
 
 export function Header() {
   const pathname = usePathname();
-  const { stores, store, selectStore } = useActiveStore();
+  const { profile, stores, store, selectStore } = useActiveStore();
 
   const showPicker = !NO_STORE_PICKER.includes(pathname);
   const singleStore = stores.length <= 1;
+  const pageTitle = pathname === '/super-admin/users' && profile?.role === 'admin'
+    ? 'Staff'
+    : TITLES[pathname] || 'BRP Operations';
 
   return (
     <header className={styles.header}>
@@ -45,7 +48,7 @@ export function Header() {
         >
           ☰
         </button>
-        <h2 className={styles.pageTitle}>{TITLES[pathname] || 'BRP Operations'}</h2>
+        <h2 className={styles.pageTitle}>{pageTitle}</h2>
       </div>
 
       <div className={styles.rightSection}>

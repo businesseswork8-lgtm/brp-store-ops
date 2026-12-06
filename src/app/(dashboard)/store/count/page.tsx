@@ -13,6 +13,7 @@ import { BRCount } from '@/components/store/BRCount';
 import { PancakesCount } from '@/components/store/PancakesCount';
 import { isBRStore } from '@/lib/br';
 import { isPancakesStore } from '@/lib/pancakes';
+import { fetchStoreStaff } from '@/lib/staff';
 
 type Item = {
   id: string; name: string; uom: string; rista_unit: string | null;
@@ -69,8 +70,8 @@ function GeneralCount() {
       setBoxes({});
       setSavedToday(new Set());
     }
-    const [{ data: st }, { data: itemRows }, { data: counts }] = await Promise.all([
-      supabase.from('staff_members').select('id, name').eq('store_id', store.id).eq('is_active', true).order('name'),
+    const [st, { data: itemRows }, { data: counts }] = await Promise.all([
+      fetchStoreStaff(supabase, store.id),
       supabase.from('items')
         .select('id, name, uom, rista_unit, count_frequency, stock_group, tare_grams, full_box_grams, item_categories!inner(brand_id)')
         .eq('is_active', true).eq('item_categories.brand_id', store.brand_id).order('name'),

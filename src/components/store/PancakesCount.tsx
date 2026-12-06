@@ -7,6 +7,7 @@ import { useActiveStore } from '@/lib/hooks/useActiveStore';
 import { istDate, addDays, displayDate, isLateNightShift, formatDateTime, shortDate } from '@/lib/dates';
 import { StockTabs } from '@/components/store/StockTabs';
 import { PancakePrepRecipe, formatNetGrams, formatQty } from '@/lib/pancakes';
+import { fetchStoreStaff } from '@/lib/staff';
 
 type TrackedItem = {
   id: string;
@@ -84,8 +85,8 @@ export function PancakesCount() {
       setSavedPrep(new Set());
     }
 
-    const [{ data: st }, { data: itemRows }, { data: counts }, { data: recipeRows }, { data: prepRows }] = await Promise.all([
-      supabase.from('staff_members').select('id, name').eq('store_id', store.id).eq('is_active', true).order('name'),
+    const [st, { data: itemRows }, { data: counts }, { data: recipeRows }, { data: prepRows }] = await Promise.all([
+      fetchStoreStaff(supabase, store.id),
       supabase.from('items')
         .select('id, name, uom, full_box_grams, item_categories!inner(brand_id, name, sort_order)')
         .eq('is_active', true)
@@ -347,7 +348,7 @@ export function PancakesCount() {
   if (storeLoading || (loading && store)) return <div className={styles.spinner}></div>;
   if (!store) return <div className={styles.container}>No store is assigned to this login.</div>;
 
-  const nutellaRecipes = recipes.filter(r => r.code === 'nutella_pastry' || r.code === 'nutella_cake');
+  const nutellaRecipes = recipes.filter(r => r.code.startsWith('nutella_'));
   const batterRecipes = recipes.filter(r => r.code === 'waffle_batter' || r.code === 'pancake_batter');
 
   const shown = items.filter(i => !search.trim() || i.name.toLowerCase().includes(search.trim().toLowerCase()));
