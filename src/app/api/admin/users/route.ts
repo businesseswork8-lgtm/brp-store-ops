@@ -69,7 +69,7 @@ export async function POST(request: NextRequest) {
   return NextResponse.json({ id: created.user.id })
 }
 
-/** Turn a login on/off or change password. Body: { id, is_active } | { id, password } */
+/** Change a login's password. Body: { id, password } */
 export async function PATCH(request: NextRequest) {
   const me = await requireSuperAdmin()
   if (!me) return NextResponse.json({ error: 'Only a Super Admin can change logins.' }, { status: 403 })
@@ -78,33 +78,69 @@ export async function PATCH(request: NextRequest) {
   const id = String(body?.id || '')
   if (!id) return NextResponse.json({ error: 'Missing user id.' }, { status: 400 })
 
+  const password = typeof body?.password === 'string' ? body.password : ''
+  if (password.length < 8) {
+    return NextResponse.json({ error: 'Password must be at least 8 characters.' }, { status: 400 })
+  }
+
   let admin
   try { admin = createAdminClient() } catch (e) {
     return NextResponse.json({ error: (e as Error).message }, { status: 500 })
   }
 
-  // Set a new password for a login (no email needed)
-  if (typeof body?.password === 'string') {
-    const password = body.password
-    if (password.length < 8) return NextResponse.json({ error: 'Password must be at least 8 characters.' }, { status: 400 })
-    const { error } = await admin.auth.admin.updateUserById(id, { password })
-    if (error) return NextResponse.json({ error: error.message }, { status: 500 })
-    return NextResponse.json({ ok: true })
+  const { error } = await admin.auth.admin.updateUserById(id, { password })
+  if (error) return NextResponse.json({ error: error.message }, { status: 500 })
+  return NextResponse.json({ ok: true })
+}
+
+const TABLES_WITH_REQUIRED_SUBMITTER = [
+  'daily_stock_entries',
+  'daily_wastage_log',
+  'daily_tasting_log',
+  'daily_cash_tally',
+  'daily_sales_summary',
+  'purchase_orders',
+  'monthly_audit_entries',
+  'daily_cash_transactions',
+] as const
+
+/** Permanently delete a login. Body: { id } */
+export async function DELETE(request: NextRequest) {
+  const me = await requireSuperAdmin()
+  if (!me) return NextResponse.json({ error: 'Only a Super Admin can delete logins.' }, { status: 403 })
+
+  const body = await request.json().catch(() => null)
+  const id = String(body?.id || request.nextUrl.searchParams.get('id') || '')
+  if (!id) return NextResponse.json({ error: 'Missing user id.' }, { status: 400 })
+  if (id === me.id) {
+    return NextResponse.json({ error: "You can't delete your own login." }, { status: 400 })
   }
 
-  const isActive = Boolean(body?.is_active)
-  if (id === me.id && !isActive) {
-    return NextResponse.json({ error: "You can't deactivate your own login." }, { status: 400 })
+  let admin
+  try { admin = createAdminClient() } catch (e) {
+    return NextResponse.json({ error: (e as Error).message }, { status: 500 })
   }
 
-  const { error: profErr } = await admin.from('profiles').update({ is_active: isActive }).eq('id', id)
-  if (profErr) return NextResponse.json({ error: profErr.message }, { status: 500 })
+  // Reassign required submitted_by_profile_id references to the acting Super Admin
+  // so historical store records are preserved and ON DELETE RESTRICT / CASCADE constraints are safe.
+  for (const table of TABLES_WITH_REQUIRED_SUBMITTER) {
+    const { error } = await admin
+      .from(table)
+      .update({ submitted_by_profile_id: me.id })
+      .eq('submitted_by_profile_id', id)
+    if (error && error.code !== '42P01' && error.code !== 'PGRST205') {
+      return NextResponse.json({ error: `Could not reassign records in ${table}: ${error.message}` }, { status: 500 })
+    }
+  }
 
-  // Block sign-in at the auth level too; roll back profile if auth update fails
-  const { error: authErr } = await admin.auth.admin.updateUserById(id, { ban_duration: isActive ? 'none' : '876000h' })
+  const { error: authErr } = await admin.auth.admin.deleteUser(id)
   if (authErr) {
-    await admin.from('profiles').update({ is_active: !isActive }).eq('id', id)
-    return NextResponse.json({ error: authErr.message }, { status: 500 })
+    const notFound = authErr.status === 404 || /not found/i.test(authErr.message)
+    if (!notFound) {
+      return NextResponse.json({ error: authErr.message }, { status: 500 })
+    }
+    const { error: profErr } = await admin.from('profiles').delete().eq('id', id)
+    if (profErr) return NextResponse.json({ error: profErr.message }, { status: 500 })
   }
 
   return NextResponse.json({ ok: true })

@@ -348,16 +348,19 @@ export default function UserAndStaffManagementPage() {
     alert(`Password changed. Tell ${user.full_name || 'them'} the new password.`);
   }
 
-  async function handleToggleUserActive(user: UserProfile) {
-    const turningOff = user.is_active;
-    if (turningOff && !confirm(`Turn off login for ${user.email}? They will not be able to sign in.`)) return;
+  async function handleDeleteUser(user: UserProfile) {
+    if (user.id === myId) {
+      alert("You can't delete your own login.");
+      return;
+    }
+    if (!confirm(`Delete login "${user.full_name || user.email}" (${user.email})? This cannot be undone.`)) return;
     const res = await fetch('/api/admin/users', {
-      method: 'PATCH',
+      method: 'DELETE',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ id: user.id, is_active: !user.is_active }),
+      body: JSON.stringify({ id: user.id }),
     });
     const result = await res.json().catch(() => ({}));
-    if (!res.ok) alert('Could not update login: ' + (result.error || res.statusText));
+    if (!res.ok) alert('Could not delete login: ' + (result.error || res.statusText));
     else fetchData();
   }
 
@@ -1060,8 +1063,18 @@ export default function UserAndStaffManagementPage() {
                               <button className={styles.btnSecondary} onClick={() => handleSetPassword(user)}>
                                 🔑 Set password
                               </button>
-                              <button className={styles.btnSecondary} onClick={() => handleToggleUserActive(user)}>
-                                {user.is_active ? 'Turn off login' : 'Turn on login'}
+                              <button
+                                className={styles.btnSecondary}
+                                style={{
+                                  color: '#dc2626',
+                                  borderColor: '#fecaca',
+                                  ...(user.id === myId ? { opacity: 0.45, cursor: 'not-allowed' } : {}),
+                                }}
+                                disabled={user.id === myId}
+                                title={user.id === myId ? "You can't delete your own login" : 'Delete user login'}
+                                onClick={() => handleDeleteUser(user)}
+                              >
+                                Delete
                               </button>
                             </div>
                           )}
