@@ -488,57 +488,6 @@ export function BRCount() {
     load();
   };
 
-  const fillEmptyWithZero = async () => {
-    if (!store) return;
-    const currentStaff = staffRef.current;
-    if (!currentStaff) {
-      showToast('Select who is weighing at the top first', 'error');
-      return;
-    }
-    const missing = flavours.filter(f => boxEntryEmpty(cur[f.id] || EMPTY));
-    if (!missing.length) {
-      showToast('All flavours already have an entry', 'success');
-      return;
-    }
-    const zeroEntry: BoxEntry = { unopened: '0', openGross: '' };
-    const updatedCur = { ...cur };
-    missing.forEach(f => {
-      updatedCur[f.id] = zeroEntry;
-    });
-    setEntries(x => ({ ...x, [session]: updatedCur }));
-
-    try {
-      const { data: { user } } = await supabase.auth.getUser();
-      const rows = missing.map(f => ({
-        store_id: store.id,
-        item_id: f.id,
-        count_date: today,
-        session,
-        unopened_boxes: 0,
-        sealed_grams: 0,
-        open_box_gross: 0,
-        grams: 0,
-        staff_member_id: currentStaff,
-        submitted_by_profile_id: user?.id,
-        updated_at: new Date().toISOString(),
-      }));
-      const { error } = await supabase.from('br_flavour_counts').upsert(rows, { onConflict: 'store_id,item_id,count_date,session' });
-      if (error) {
-        showToast('Could not save zero entries: ' + error.message, 'error');
-      } else {
-        missing.forEach(f => dirtyKeysRef.current.delete(`${session}:${f.id}`));
-        setSaved(prev => ({
-          ...prev,
-          [session]: new Set([...prev[session], ...missing.map(f => f.id)]),
-        }));
-        showToast(`Marked ${missing.length} unstocked flavour${missing.length > 1 ? 's' : ''} as 0`, 'success');
-      }
-    } catch (err) {
-      console.error(err);
-      showToast('Could not save zero entries', 'error');
-    }
-  };
-
   if (storeLoading || (loading && store)) return <div className={styles.spinner}></div>;
   if (!store) return <div className={styles.container}>No store is assigned to this login.</div>;
 
@@ -546,7 +495,6 @@ export function BRCount() {
   const shown = flavours.filter(f => !term || f.name.toLowerCase().includes(term));
   const ranges = Array.from(new Set(shown.map(f => f.item_categories.name)));
   const filled = flavours.filter(f => !boxEntryEmpty(cur[f.id] || EMPTY)).length;
-  const missingCount = flavours.length - filled;
   const total = flavours.reduce((t, f) => {
     const e = cur[f.id];
     if (!e || boxEntryEmpty(e)) return t;
@@ -648,18 +596,8 @@ export function BRCount() {
         <input className={styles.input} style={{ flex: 1, minWidth: 180 }} placeholder="Search flavour…" value={search} onChange={e => setSearch(e.target.value)} />
       </div>
 
-      {/* Helpful 1-click speed shortcut + Cabinet Planogram toggle */}
+      {/* Cabinet Planogram toggle */}
       <div style={{ display: 'flex', gap: '0.75rem', flexWrap: 'wrap', margin: '0.75rem 0 1rem' }}>
-        {missingCount > 0 && (
-          <button
-            type="button"
-            className={styles.secondaryButton}
-            onClick={fillEmptyWithZero}
-            style={{ fontSize: '0.82rem', padding: '0.45rem 0.8rem', background: 'var(--bg-secondary)', border: '1px solid var(--border-color)', borderRadius: '6px' }}
-          >
-            ⚡ Set {missingCount} unstocked flavour{missingCount > 1 ? 's' : ''} to 0 boxes
-          </button>
-        )}
         <button
           type="button"
           className={styles.secondaryButton}
