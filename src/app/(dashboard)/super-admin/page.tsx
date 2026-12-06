@@ -7,6 +7,7 @@ import { istDate, addDays, displayDate, shortDate, formatDateTime, isLateNightSh
 import { Frequency, isDue } from '@/lib/stock/schedule';
 import styles from './super-admin.module.css';
 import { BR_BRAND_ID, computeBRAllowance, grams, isRollCakeItem, repairLateNightBRCounts } from '@/lib/br';
+import { PANCAKES_BRAND_ID } from '@/lib/pancakes';
 import { canEditStore, filterStoresForProfile, MyProfile } from '@/lib/hooks/useActiveStore';
 
 type StoreRow = {
@@ -47,6 +48,15 @@ type StoreRow = {
     shortageGrams: number;
     checked: boolean;
     totalKg?: number;
+  };
+  pancake?: {
+    tracked: number;
+    closed: number;
+    closedTime: string | null;
+    itemsUploaded: boolean;
+    over: number;
+    shortageGrams: number;
+    checked: boolean;
   };
 };
 
@@ -187,6 +197,49 @@ export default function AllStoresPage() {
         };
       }
 
+      let pancake: StoreRow['pancake'];
+      if (st.brand_id === PANCAKES_BRAND_ID) {
+        const [{ data: repDay }, { data: weighed }] = await Promise.all([
+          supabase.rpc('pancake_period_report', { p_store_id: st.id, p_from: selectedDate, p_to: selectedDate }),
+          supabase.from('pancake_stock_counts').select('item_id, created_at, updated_at')
+            .eq('store_id', st.id).eq('count_date', selectedDate).eq('session', 'closing'),
+        ]);
+
+        const rep = (repDay || []) as {
+          opening: number | null;
+          closing: number | null;
+          gap: number | null;
+          allowance: number;
+          status: string;
+        }[];
+        const closeWeighed = weighed || [];
+        const latestCloseIso = closeWeighed.reduce<string | null>((latest, w) => {
+          const t = w.updated_at || w.created_at;
+          return !latest || (t && t > latest) ? t : latest;
+        }, null);
+
+        const hasItemsSales = Boolean(sales?.has_items);
+        let overCount = 0;
+        let totalShortageGrams = 0;
+        rep.forEach(r => {
+          if (r.status === 'OVER') {
+            overCount += 1;
+            totalShortageGrams += Math.max(0, Number(r.gap || 0) - Number(r.allowance || 0));
+          }
+        });
+
+        const trackedCount = (items || []).filter((x: { count_frequency?: string }) => x.count_frequency === 'daily').length;
+        pancake = {
+          tracked: trackedCount || rep.length,
+          closed: closeWeighed.length,
+          closedTime: latestCloseIso ? formatDateTime(latestCloseIso) : null,
+          itemsUploaded: hasItemsSales,
+          over: overCount,
+          shortageGrams: totalShortageGrams,
+          checked: hasItemsSales && rep.some(x => x.opening !== null && x.closing !== null),
+        };
+      }
+
       const last: Record<string, string> = {};
       let latestCountIso: string | null = null;
       let prevDate: string | null = null;
@@ -257,6 +310,7 @@ export default function AllStoresPage() {
         excess: okRows.filter(r => Number(r.variance_amount) > 0).reduce((t, r) => t + Number(r.variance_amount), 0),
         problems: rep.filter(r => r.status === 'CHECK_RECEIVED' && r.closing_date === selectedDate).length,
         br,
+        pancake,
       } as StoreRow;
     }));
     setRows(out);
@@ -441,7 +495,7 @@ export default function AllStoresPage() {
             <div className={styles.statCard}>
               <div className={styles.statLabel}>Closing Stock Completed ({shortDate(selectedDate)})</div>
               <div className={styles.statValue}>
-                {visibleRows.filter(r => r.br ? r.br.flavours > 0 && r.br.closed >= r.br.flavours : r.due > 0 && r.counted >= r.due).length} / {visibleRows.length} stores
+                {visibleRows.filter(r => r.br ? r.br.flavours > 0 && r.br.closed >= r.br.flavours : r.pancake ? r.pancake.tracked > 0 && r.pancake.closed >= r.pancake.tracked : r.due > 0 && r.counted >= r.due).length} / {visibleRows.length} stores
               </div>
             </div>
             <div className={styles.statCard}>
@@ -504,7 +558,7 @@ export default function AllStoresPage() {
                               </span>
                             )}
                           </div>
-                        ) : (
+                        ) : r.pancake ? null : (
                           <div style={{ fontSize: '0.78rem', color: 'var(--text-secondary)' }}>
                             📦 Opening baseline: {r.prevCountDate ? `Prev close (${shortDate(r.prevCountDate)})` : 'First count'}
                           </div>
@@ -585,6 +639,18 @@ export default function AllStoresPage() {
                               </span>
                             )}
                           </div>
+                        ) : r.pancake ? (
+                          <div>
+                            🥞 Weigh: {r.pancake.closed >= r.pancake.tracked && r.pancake.tracked > 0 ? (
+                              <span style={{ color: 'var(--success)', fontWeight: 600 }}>
+                                ✓ {r.pancake.closed}/{r.pancake.tracked} <span style={{ fontSize: '0.74rem', color: 'var(--text-secondary)', fontWeight: 400 }}>({r.pancake.closedTime})</span>
+                              </span>
+                            ) : (
+                              <span className={styles.badgeDefault}>
+                                {r.pancake.closed}/{r.pancake.tracked} {r.pancake.closedTime ? `(${r.pancake.closedTime})` : 'Pending'}
+                              </span>
+                            )}
+                          </div>
                         ) : (
                           <div>
                             📦 Stock: {r.due === 0 ? (
@@ -613,6 +679,8 @@ export default function AllStoresPage() {
                         <div>
                           {r.br ? (
                             <>Sales By Items {ok(r.br.itemsUploaded)}</>
+                          ) : r.pancake ? (
+                            <>Sales By Items {ok(r.pancake.itemsUploaded)}</>
                           ) : (
                             <>Consumption Usage {ok(r.usageUploaded)}</>
                           )}
@@ -634,6 +702,18 @@ export default function AllStoresPage() {
                           <div>
                             <span className={styles.badgeDanger}>
                               ⚠ {grams(r.br.shortageGrams)} short ({r.br.over} flv)
+                            </span>
+                          </div>
+                        ) : (
+                          <span className={styles.badgeSuccess}>✓ 0 g shortage</span>
+                        )
+                      ) : r.pancake ? (
+                        !r.pancake.checked ? (
+                          <span className={styles.badgeDefault}>Awaiting weigh &amp; sales</span>
+                        ) : r.pancake.over > 0 ? (
+                          <div>
+                            <span className={styles.badgeDanger}>
+                              ⚠ {grams(r.pancake.shortageGrams)} short ({r.pancake.over} item{r.pancake.over === 1 ? '' : 's'})
                             </span>
                           </div>
                         ) : (
