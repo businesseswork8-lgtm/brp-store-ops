@@ -1718,6 +1718,25 @@ export function BRReport() {
                         <td className={styles.stickyCol} style={{ fontWeight: 600 }}>
                           {r.flavour}
                           <div style={{ fontSize: '0.72rem', color: 'var(--text-secondary)' }}>{r.range_name}</div>
+                          {(() => {
+                            const sealedForRow = bulkTubs.filter(t => t.item_id === r.item_id && t.status === 'sealed');
+                            const openedTodayForRow = bulkTubs.filter(t => t.item_id === r.item_id && t.opened_date === date);
+                            if (!sealedForRow.length && !openedTodayForRow.length) return null;
+                            return (
+                              <div style={{ display: 'flex', gap: '0.35rem', flexWrap: 'wrap', marginTop: '0.2rem', fontSize: '0.7rem' }}>
+                                {sealedForRow.length > 0 && (
+                                  <span style={{ color: '#9aa4ff', fontWeight: 600 }}>
+                                    ❄️ {sealedForRow.map(t => `${Math.round(t.gross_grams)}g`).join(' · ')}
+                                  </span>
+                                )}
+                                {openedTodayForRow.length > 0 && (
+                                  <span style={{ color: '#69f0ae', fontWeight: 600 }}>
+                                    🍨 Opened: {openedTodayForRow.map(t => `${Math.round(t.gross_grams)}g`).join(', ')}
+                                  </span>
+                                )}
+                              </div>
+                            );
+                          })()}
                           {breaksByItem[r.item_id]?.length > 0 && (
                             <button
                               type="button"
@@ -1845,6 +1864,25 @@ export function BRReport() {
                         <td className={styles.stickyCol} style={{ fontWeight: 600 }}>
                           {r.flavour}
                           <div style={{ fontSize: '0.72rem', color: 'var(--text-secondary)' }}>{r.range_name}</div>
+                          {(() => {
+                            const sealedForRow = bulkTubs.filter(t => t.item_id === r.item_id && t.status === 'sealed');
+                            const openedTodayForRow = bulkTubs.filter(t => t.item_id === r.item_id && t.opened_date === date);
+                            if (!sealedForRow.length && !openedTodayForRow.length) return null;
+                            return (
+                              <div style={{ display: 'flex', gap: '0.35rem', flexWrap: 'wrap', marginTop: '0.2rem', fontSize: '0.7rem' }}>
+                                {sealedForRow.length > 0 && (
+                                  <span style={{ color: '#9aa4ff', fontWeight: 600 }}>
+                                    ❄️ {sealedForRow.map(t => `${Math.round(t.gross_grams)}g`).join(' · ')}
+                                  </span>
+                                )}
+                                {openedTodayForRow.length > 0 && (
+                                  <span style={{ color: '#69f0ae', fontWeight: 600 }}>
+                                    🍨 Opened: {openedTodayForRow.map(t => `${Math.round(t.gross_grams)}g`).join(', ')}
+                                  </span>
+                                )}
+                              </div>
+                            );
+                          })()}
                           {breaksByItem[r.item_id]?.length > 0 && (
                             <button
                               type="button"
