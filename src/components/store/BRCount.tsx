@@ -6,10 +6,8 @@ import styles from '@/app/(dashboard)/store/store.module.css';
 import { useActiveStore } from '@/lib/hooks/useActiveStore';
 import { istDate, addDays, displayDate, isLateNightShift, formatTime, formatDateTime } from '@/lib/dates';
 import {
-  BOX_TRANSFER_WASTAGE_GRAMS,
   BoxEntry,
   BulkTub,
-  BulkTubOpenMode,
   boxEntryEmpty,
   boxNet,
   EMPTY_BOX_GRAMS,
@@ -49,11 +47,6 @@ export function BRCount() {
   const [showPlanogram, setShowPlanogram] = useState(false);
   const [toast, setToast] = useState<{ message: string; type: 'success' | 'error' } | null>(null);
   const [bulkTubs, setBulkTubs] = useState<BulkTub[]>([]);
-  const [openBulkModal, setOpenBulkModal] = useState<{
-    flavour: Flavour;
-    selectedTubId: string;
-    mode: BulkTubOpenMode;
-  } | null>(null);
   const [savingBulkAction, setSavingBulkAction] = useState(false);
 
   const debounceTimers = useRef<Record<string, ReturnType<typeof setTimeout>>>({});
@@ -205,54 +198,31 @@ export function BRCount() {
     return sealedTubsByItem[f.id] || [];
   };
 
-  const openBulkDialog = (f: Flavour) => {
-    const sealed = sealedTubsByItem[f.id] || [];
-    setOpenBulkModal({
-      flavour: f,
-      selectedTubId: sealed.length > 0 ? sealed[0].id : 'legacy',
-      mode: 'fresh',
-    });
+  /** Build the effective BoxEntry for a flavour: for ice cream bulks, unopened count always comes from tracked freezer tubs. */
+  const effectiveBoxEntry = (f: Flavour, raw?: BoxEntry): BoxEntry => {
+    const b = raw || cur[f.id] || EMPTY;
+    if (isRollCakeItem(f.name, f.item_categories.name)) return b;
+    const sealedCount = (sealedTubsByItem[f.id] || []).length;
+    if (sealedCount === 0 && b.openGross.trim() === '' && b.unopened.trim() === '') return EMPTY;
+    return { unopened: String(sealedCount), openGross: b.openGross };
   };
 
-  const confirmOpenBulk = async () => {
-    if (!store || !openBulkModal) return;
+  const handleOpenTub = async (flavour: Flavour, tub: BulkTub) => {
+    if (!store) return;
     const currentStaff = staffRef.current;
     if (!currentStaff) {
       showToast('Select who is weighing at the top first', 'error');
       return;
     }
-    const { flavour, selectedTubId, mode } = openBulkModal;
+    if (!confirm(`Open ${Math.round(tub.gross_grams)} g bulk of ${flavour.name}?`)) return;
     setSavingBulkAction(true);
     try {
       const { data: { user } } = await supabase.auth.getUser();
       if (!user) throw new Error('Session expired. Please log in again.');
 
       const nowIso = new Date().toISOString();
-      const selectedTub = (sealedTubsByItem[flavour.id] || []).find(t => t.id === selectedTubId) || null;
-      const tubLabel = selectedTub ? `${Math.round(selectedTub.gross_grams)}g bulk` : 'Old Stock bulk (2250g)';
 
-      // 1. If Box Transfer, auto-log 30 g wastage
-      let wastageLogId: string | null = null;
-      if (mode === 'transfer') {
-        const { data: wData, error: wErr } = await supabase
-          .from('daily_wastage_log')
-          .insert({
-            store_id: store.id,
-            item_id: flavour.id,
-            entry_date: today,
-            quantity_wasted: BOX_TRANSFER_WASTAGE_GRAMS,
-            reason: 'box_transfer',
-            reason_notes: `Box transfer → ${tubLabel}`,
-            staff_member_id: currentStaff,
-            submitted_by_profile_id: user.id,
-          })
-          .select('id')
-          .single();
-        if (wErr) throw wErr;
-        wastageLogId = wData?.id ?? null;
-      }
-
-      // 2. Mark previous open tub (if any) as finished
+      // Mark previous open tub (if any) as finished
       const prevOpen = openTubByItem[flavour.id];
       if (prevOpen) {
         const { error: finErr } = await supabase
@@ -262,40 +232,22 @@ export function BRCount() {
         if (finErr) throw finErr;
       }
 
-      // 3. Mark selected sealed tub as open (if tracked)
-      if (selectedTub) {
-        const { error: opErr } = await supabase
-          .from('br_bulk_tubs')
-          .update({
-            status: 'open',
-            opened_date: today,
-            opened_at: nowIso,
-            opened_mode: mode,
-            opened_by_staff_id: currentStaff,
-            opened_by_profile_id: user.id,
-            wastage_log_id: wastageLogId,
-            updated_at: nowIso,
-          })
-          .eq('id', selectedTub.id);
-        if (opErr) throw opErr;
-      }
+      // Mark selected sealed tub as open
+      const { error: opErr } = await supabase
+        .from('br_bulk_tubs')
+        .update({
+          status: 'open',
+          opened_date: today,
+          opened_at: nowIso,
+          opened_mode: 'fresh',
+          opened_by_staff_id: currentStaff,
+          opened_by_profile_id: user.id,
+          updated_at: nowIso,
+        })
+        .eq('id', tub.id);
+      if (opErr) throw opErr;
 
-      // Update local state immediately
-      const remainingSealed = (sealedTubsByItem[flavour.id] || []).filter(t => t.id !== selectedTub?.id);
-      setOpenBulkModal(null);
-      showToast(
-        mode === 'transfer'
-          ? `Opened ${flavour.name} (${tubLabel}) · Box Transfer (${BOX_TRANSFER_WASTAGE_GRAMS}g wastage logged)`
-          : `Opened ${flavour.name} (${tubLabel}) · Fresh Open`,
-        'success'
-      );
-
-      // Refresh tubs and re-sync saved count if already entered in this session
-      const existingEntry = cur[flavour.id];
-      if (existingEntry && !boxEntryEmpty(existingEntry) && Number(existingEntry.unopened) > remainingSealed.length && selectedTub) {
-        const decremented: BoxEntry = { ...existingEntry, unopened: String(Math.max(0, Number(existingEntry.unopened) - 1)) };
-        setEntries(x => ({ ...x, [session]: { ...x[session], [flavour.id]: decremented } }));
-      }
+      showToast(`Opened ${Math.round(tub.gross_grams)} g ${flavour.name} — now weigh the display bulk on the scale`, 'success');
       await load();
     } catch (err) {
       const m = err instanceof Error ? err.message : 'Could not mark bulk opened.';
@@ -345,7 +297,7 @@ export function BRCount() {
       clearTimeout(debounceTimers.current[f.id]);
       delete debounceTimers.current[f.id];
     }
-    const b = entryOverride || cur[f.id] || EMPTY;
+    const b = effectiveBoxEntry(f, entryOverride);
 
     if (boxEntryEmpty(b)) {
       if (saved[session].has(f.id)) {
@@ -453,22 +405,23 @@ export function BRCount() {
   const save = async () => {
     if (!store) return;
     if (!staff) { showToast('Please select who is weighing', 'error'); return; }
-    const missing = flavours.filter(f => boxEntryEmpty(cur[f.id] || EMPTY));
+    const missing = flavours.filter(f => boxEntryEmpty(effectiveBoxEntry(f)));
     if (missing.length) {
-      showToast(`Every flavour is needed. ${missing.length} still empty (e.g. ${missing[0].name}). If a flavour has nothing, enter 0 boxes.`, 'error');
+      showToast(`Every flavour is needed. ${missing.length} still empty (e.g. ${missing[0].name}). If a flavour has no display bulk, enter 0.`, 'error');
       return;
     }
     const rows = [];
     for (const f of flavours) {
-      const r = boxNet(f, cur[f.id], { sealedTubs: getSealedTubsForFlavour(f) });
+      const eff = effectiveBoxEntry(f);
+      const r = boxNet(f, eff, { sealedTubs: getSealedTubsForFlavour(f) });
       if (r.error) { showToast(r.error, 'error'); return; }
       const tempStr = temps[session][f.id] ?? '';
       const tempNum = tempStr.trim() !== '' && !isNaN(Number(tempStr)) ? Number(tempStr) : null;
       rows.push({
         store_id: store.id, item_id: f.id, count_date: today, session,
-        unopened_boxes: Number(cur[f.id].unopened) || 0,
+        unopened_boxes: Number(eff.unopened) || 0,
         sealed_grams: r.sealedGrams ?? 0,
-        open_box_gross: r.grossGrams ?? (Number(cur[f.id].openGross) || 0),
+        open_box_gross: r.grossGrams ?? (Number(eff.openGross) || 0),
         grams: r.grams ?? 0,
         temperature_c: tempNum,
         staff_member_id: staff,
@@ -494,10 +447,10 @@ export function BRCount() {
   const term = search.trim().toLowerCase();
   const shown = flavours.filter(f => !term || f.name.toLowerCase().includes(term));
   const ranges = Array.from(new Set(shown.map(f => f.item_categories.name)));
-  const filled = flavours.filter(f => !boxEntryEmpty(cur[f.id] || EMPTY)).length;
+  const filled = flavours.filter(f => !boxEntryEmpty(effectiveBoxEntry(f))).length;
   const total = flavours.reduce((t, f) => {
-    const e = cur[f.id];
-    if (!e || boxEntryEmpty(e)) return t;
+    const e = effectiveBoxEntry(f);
+    if (boxEntryEmpty(e)) return t;
     const r = boxNet(f, e, { sealedTubs: getSealedTubsForFlavour(f) });
     return t + (r.grams || 0);
   }, 0);
@@ -506,9 +459,9 @@ export function BRCount() {
   const openingWarnings: Record<string, { type: 'PHANTOM_BULK' | 'OVERNIGHT_GAIN'; message: string }> = {};
   if (session === 'opening') {
     for (const f of flavours) {
-      const b = cur[f.id];
+      const b = effectiveBoxEntry(f);
       const prevB = lastNightBoxes[f.id];
-      if (!b || boxEntryEmpty(b) || !prevB) continue;
+      if (boxEntryEmpty(b) || !prevB) continue;
       const r = boxNet(f, b, { sealedTubs: getSealedTubsForFlavour(f) });
       if (r.error || r.grams === null) continue;
       const prevUnopened = Number(prevB.unopened) || 0;
@@ -578,9 +531,8 @@ export function BRCount() {
       </div>
 
       <p className={styles.statusText} style={{ marginBottom: '1rem' }}>
-        For each flavour: <strong>Box 1</strong> = how many <strong>packed (sealed) boxes</strong>. <strong>Box 2</strong> = put the <strong>open box / tray</strong> on the scale and type
-        exactly what it shows — <strong>with the box or tray</strong>. The app auto-subtracts {EMPTY_BOX_GRAMS} g for ice cream boxes (uses each box&apos;s actual weighed weight; legacy unmarked = {FULL_BOX_GRAMS} g) and 310 g for roll cake trays (900 g; Iranian = 637 g).
-        Opening a new ice cream bulk? Tap <strong>Open Bulk</strong> on the flavour card (Box Transfer auto-logs {BOX_TRANSFER_WASTAGE_GRAMS} g wastage).
+        For each ice cream flavour: only put the <strong>display (open) bulk</strong> on the scale and type the machine weight (auto-subtracts {EMPTY_BOX_GRAMS} g box).
+        Packed freezer bulks are tracked automatically — only tap a freezer box weight when you open it. Roll cakes: enter packed boxes + open tray (auto-subtracts 310 g).
       </p>
 
       <div className={styles.controls} style={{ display: 'flex', gap: '0.75rem', flexWrap: 'wrap' }}>
@@ -689,19 +641,16 @@ export function BRCount() {
             <h2 className={styles.categoryHeader}>{rg}</h2>
             <div className={styles.itemGrid}>
               {shown.filter(f => f.item_categories.name === rg).map(f => {
-                const b = cur[f.id] || EMPTY;
+                const rawB = cur[f.id] || EMPTY;
                 const isRC = isRollCakeItem(f.name, f.item_categories.name);
                 const sealedTubs = isRC ? [] : (sealedTubsByItem[f.id] || []);
                 const openTub = isRC ? undefined : openTubByItem[f.id];
                 const openedToday = isRC ? [] : (todayOpenedByItem[f.id] || []);
+                const b = effectiveBoxEntry(f, rawB);
                 const r = boxEntryEmpty(b) ? null : boxNet(f, b, { sealedTubs: isRC ? undefined : sealedTubs });
                 const isItemSaved = saved[session].has(f.id);
                 const isItemSaving = savingId === f.id;
                 const warn = openingWarnings[f.id];
-                const enteredUnopened = b.unopened.trim() === '' ? null : Number(b.unopened);
-                const unloggedOpenCount = !isRC && enteredUnopened !== null && sealedTubs.length > enteredUnopened
-                  ? sealedTubs.length - enteredUnopened
-                  : 0;
                 return (
                   <div
                     key={f.id}
@@ -717,47 +666,38 @@ export function BRCount() {
                           <span style={{ fontSize: '0.75rem', color: 'var(--success)', marginLeft: '0.5rem' }}>✓ auto-saved</span>
                         ) : null}
                       </span>
-                      {!isRC && (
+                      {!isRC && (sealedTubs.length > 0 || openTub || openedToday.length > 0) && (
                         <div style={{ display: 'flex', flexDirection: 'column', gap: '0.3rem', marginTop: '0.1rem' }}>
-                          <div style={{ display: 'flex', alignItems: 'center', gap: '0.4rem', flexWrap: 'wrap' }}>
-                            <button
-                              type="button"
-                              onClick={() => openBulkDialog(f)}
-                              style={{
-                                fontSize: '0.74rem',
-                                padding: '0.24rem 0.6rem',
-                                borderRadius: '6px',
-                                border: sealedTubs.length > 0 || (enteredUnopened !== null && enteredUnopened > 0)
-                                  ? '1px solid rgba(95,107,255,0.55)'
-                                  : '1px solid var(--border-color)',
-                                background: sealedTubs.length > 0 || (enteredUnopened !== null && enteredUnopened > 0)
-                                  ? 'rgba(95,107,255,0.16)'
-                                  : 'rgba(255,255,255,0.04)',
-                                color: sealedTubs.length > 0 || (enteredUnopened !== null && enteredUnopened > 0)
-                                  ? '#c7ceff'
-                                  : 'var(--text-secondary)',
-                                fontWeight: 600,
-                                cursor: 'pointer',
-                                whiteSpace: 'nowrap',
-                              }}
-                            >
-                              📦 Open / Transfer Bulk
-                            </button>
-                            {sealedTubs.length > 0 && (
-                              <span style={{ fontSize: '0.73rem', color: 'var(--text-secondary)' }}>
-                                ❄️ <strong style={{ color: 'var(--text-primary)' }}>{sealedTubs.map(t => `${Math.round(t.gross_grams)}g`).join(' · ')}</strong>
-                              </span>
-                            )}
-                          </div>
-                          {openTub && (
-                            <span style={{ fontSize: '0.73rem', color: '#93c5fd' }}>
-                              🍨 Display: <strong>{Math.round(openTub.gross_grams)}g</strong>
-                              {openTub.opened_mode === 'transfer' ? ' (Transfer)' : ''}
-                            </span>
+                          {sealedTubs.length > 0 && (
+                            <div style={{ display: 'flex', alignItems: 'center', gap: '0.35rem', flexWrap: 'wrap' }}>
+                              <span style={{ fontSize: '0.72rem', color: 'var(--text-secondary)' }}>❄️ Freezer ({sealedTubs.length}):</span>
+                              {sealedTubs.map(t => (
+                                <button
+                                  key={t.id}
+                                  type="button"
+                                  disabled={savingBulkAction}
+                                  onClick={() => handleOpenTub(f, t)}
+                                  title={`Tap to open ${Math.round(t.gross_grams)} g bulk (net ${Math.round(t.net_grams)} g)`}
+                                  style={{
+                                    fontSize: '0.74rem',
+                                    padding: '0.2rem 0.55rem',
+                                    borderRadius: '999px',
+                                    border: '1px solid rgba(95,107,255,0.55)',
+                                    background: 'rgba(95,107,255,0.16)',
+                                    color: '#c7ceff',
+                                    fontWeight: 600,
+                                    cursor: 'pointer',
+                                    whiteSpace: 'nowrap',
+                                  }}
+                                >
+                                  {Math.round(t.gross_grams)}g · Open
+                                </button>
+                              ))}
+                            </div>
                           )}
                           {openedToday.map(t => (
-                            <span key={t.id} style={{ fontSize: '0.73rem', color: '#69f0ae', display: 'inline-flex', alignItems: 'center', gap: '0.3rem', flexWrap: 'wrap' }}>
-                              ✓ Opened {Math.round(t.gross_grams)}g today{t.opened_mode === 'transfer' ? ` (Transfer · ${BOX_TRANSFER_WASTAGE_GRAMS}g waste)` : ''}
+                            <span key={t.id} style={{ fontSize: '0.73rem', color: '#69f0ae', display: 'inline-flex', alignItems: 'center', gap: '0.35rem', flexWrap: 'wrap' }}>
+                              ✓ Opened {Math.round(t.gross_grams)}g today
                               <button
                                 type="button"
                                 onClick={() => undoTodayOpen(f, t)}
@@ -772,21 +712,23 @@ export function BRCount() {
                       )}
                     </div>
                     <div style={{ display: 'flex', gap: '0.75rem', flexWrap: 'wrap' }}>
-                      <label style={{ display: 'flex', flexDirection: 'column', gap: '0.25rem', fontSize: '0.75rem', color: 'var(--text-secondary)', flex: '1 1 95px', minWidth: 95, maxWidth: 130 }}>
-                        Packed boxes
-                        <input type="number" inputMode="numeric" min="0" step="1" className={styles.input}
-                          style={{ padding: '0.6rem 0.75rem' }}
-                          value={b.unopened} placeholder="0" aria-label={`${f.name} packed boxes`}
-                          onChange={e => setEntry(f, 'unopened', e.target.value.replace(/[^0-9]/g, ''))}
-                          onWheel={e => e.currentTarget.blur()}
-                          onKeyDown={e => { if (e.key === 'ArrowUp' || e.key === 'ArrowDown') e.preventDefault(); }}
-                          onBlur={() => autoSaveItem(f, cur[f.id] || EMPTY, true)} />
-                      </label>
-                      <label style={{ display: 'flex', flexDirection: 'column', gap: '0.25rem', fontSize: '0.75rem', color: 'var(--text-secondary)', flex: '2 1 140px', minWidth: 140 }}>
-                        Open box on scale (g or kg, with box)
+                      {isRC && (
+                        <label style={{ display: 'flex', flexDirection: 'column', gap: '0.25rem', fontSize: '0.75rem', color: 'var(--text-secondary)', flex: '1 1 95px', minWidth: 95, maxWidth: 130 }}>
+                          Packed boxes
+                          <input type="number" inputMode="numeric" min="0" step="1" className={styles.input}
+                            style={{ padding: '0.6rem 0.75rem' }}
+                            value={rawB.unopened} placeholder="0" aria-label={`${f.name} packed boxes`}
+                            onChange={e => setEntry(f, 'unopened', e.target.value.replace(/[^0-9]/g, ''))}
+                            onWheel={e => e.currentTarget.blur()}
+                            onKeyDown={e => { if (e.key === 'ArrowUp' || e.key === 'ArrowDown') e.preventDefault(); }}
+                            onBlur={() => autoSaveItem(f, cur[f.id] || EMPTY, true)} />
+                        </label>
+                      )}
+                      <label style={{ display: 'flex', flexDirection: 'column', gap: '0.25rem', fontSize: '0.75rem', color: 'var(--text-secondary)', flex: '2 1 160px', minWidth: 160 }}>
+                        {isRC ? 'Open tray on scale (g or kg, with tray)' : 'Display bulk on scale (g or kg, with box)'}
                         <input type="number" inputMode="decimal" min="0" step="any" className={styles.input}
                           style={{ padding: '0.6rem 0.75rem' }}
-                          value={b.openGross} placeholder="e.g. 1450 or 1.45" aria-label={`${f.name} open box weight with box`}
+                          value={rawB.openGross} placeholder="e.g. 1450 or 1.45 (0 if none)" aria-label={`${f.name} open box weight with box`}
                           onChange={e => setEntry(f, 'openGross', e.target.value.replace(/[^0-9.]/g, ''))}
                           onWheel={e => e.currentTarget.blur()}
                           onKeyDown={e => { if (e.key === 'ArrowUp' || e.key === 'ArrowDown') e.preventDefault(); }}
@@ -809,20 +751,6 @@ export function BRCount() {
                       {r?.error || (r ? `= ${grams(r.grams)}` : '')}
                       {session === 'opening' && lastNight[f.id] !== undefined && !r?.error ? `${r ? ' · ' : ''}last night ${grams(lastNight[f.id])}${lastNightBoxes[f.id] ? ` (${Number(lastNightBoxes[f.id].unopened) || 0} packed)` : ''}` : ''}
                     </div>
-                    {unloggedOpenCount > 0 && (
-                      <div style={{ gridColumn: '1 / -1', marginTop: '0.2rem', padding: '0.45rem 0.65rem', borderRadius: '6px', background: 'rgba(245, 158, 11, 0.12)', border: '1px solid rgba(245, 158, 11, 0.4)', fontSize: '0.8rem', color: '#fcd34d', display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '0.5rem', flexWrap: 'wrap' }}>
-                        <span>
-                          📦 Freezer has {sealedTubs.length} tracked box{sealedTubs.length > 1 ? 'es' : ''} ({sealedTubs.map(t => `${Math.round(t.gross_grams)}g`).join(', ')}) but you entered {enteredUnopened} — mark which box was opened!
-                        </span>
-                        <button
-                          type="button"
-                          onClick={() => openBulkDialog(f)}
-                          style={{ background: 'rgba(245,158,11,0.22)', border: '1px solid rgba(245,158,11,0.5)', color: '#fff', borderRadius: '5px', padding: '0.2rem 0.55rem', fontWeight: 600, cursor: 'pointer', fontSize: '0.76rem', whiteSpace: 'nowrap' }}
-                        >
-                          Mark Opened →
-                        </button>
-                      </div>
-                    )}
                     {warn && (
                       <div style={{ gridColumn: '1 / -1', marginTop: '0.2rem', padding: '0.45rem 0.65rem', borderRadius: '6px', background: 'rgba(239, 68, 68, 0.12)', border: '1px solid rgba(239, 68, 68, 0.35)', fontSize: '0.8rem', color: '#fca5a5', display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '0.5rem', flexWrap: 'wrap' }}>
                         <span>⚠️ {warn.message}</span>
@@ -847,139 +775,6 @@ export function BRCount() {
           </button>
         </div>
       )}
-      {openBulkModal && (
-        <div style={{
-          position: 'fixed', inset: 0, background: 'rgba(0,0,0,0.72)', backdropFilter: 'blur(3px)',
-          display: 'flex', alignItems: 'center', justifyContent: 'center', zIndex: 1000, padding: '1rem',
-        }}>
-          <div style={{
-            background: 'var(--bg-card, #1a1a24)', border: '1px solid var(--border-color)',
-            borderRadius: '12px', maxWidth: '460px', width: '100%', padding: '1.5rem',
-            boxShadow: '0 8px 32px rgba(0,0,0,0.5)',
-          }}>
-            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', marginBottom: '1rem' }}>
-              <div>
-                <h3 style={{ margin: 0, fontSize: '1.15rem' }}>📦 Open / Transfer Bulk</h3>
-                <div style={{ fontSize: '0.92rem', color: 'var(--accent-primary)', fontWeight: 600, marginTop: '0.2rem' }}>
-                  {openBulkModal.flavour.name}
-                </div>
-              </div>
-              <button
-                type="button"
-                onClick={() => setOpenBulkModal(null)}
-                style={{ background: 'transparent', border: 'none', color: 'var(--text-secondary)', fontSize: '1.2rem', cursor: 'pointer' }}
-              >
-                ✕
-              </button>
-            </div>
-
-            {/* Step 1: Select which sealed box */}
-            <div style={{ marginBottom: '1rem' }}>
-              <div style={{ fontSize: '0.82rem', color: 'var(--text-secondary)', marginBottom: '0.45rem', fontWeight: 600 }}>
-                1. Which sealed box did you open? (match weight written on box)
-              </div>
-              <div style={{ display: 'flex', flexDirection: 'column', gap: '0.45rem' }}>
-                {(sealedTubsByItem[openBulkModal.flavour.id] || []).map(t => {
-                  const active = openBulkModal.selectedTubId === t.id;
-                  return (
-                    <button
-                      key={t.id}
-                      type="button"
-                      onClick={() => setOpenBulkModal({ ...openBulkModal, selectedTubId: t.id })}
-                      style={{
-                        textAlign: 'left', padding: '0.65rem 0.85rem', borderRadius: '8px', cursor: 'pointer',
-                        border: active ? '2px solid var(--accent-primary)' : '1px solid var(--border-color)',
-                        background: active ? 'rgba(95,107,255,0.16)' : 'var(--bg-secondary)',
-                        color: 'var(--text-primary)', display: 'flex', justifyContent: 'space-between', alignItems: 'center',
-                      }}
-                    >
-                      <span>
-                        <strong style={{ fontSize: '1rem' }}>{Math.round(t.gross_grams)} g</strong>
-                        <span style={{ fontSize: '0.78rem', color: 'var(--text-secondary)', marginLeft: '0.5rem' }}>
-                          (net {Math.round(t.net_grams)} g)
-                        </span>
-                      </span>
-                      <span style={{ fontSize: '0.75rem', color: 'var(--text-secondary)' }}>
-                        {t.source === 'audit_baseline' ? 'Audit Stock' : `Rcvd ${t.received_date}`}
-                      </span>
-                    </button>
-                  );
-                })}
-                <button
-                  type="button"
-                  onClick={() => setOpenBulkModal({ ...openBulkModal, selectedTubId: 'legacy' })}
-                  style={{
-                    textAlign: 'left', padding: '0.55rem 0.85rem', borderRadius: '8px', cursor: 'pointer',
-                    border: openBulkModal.selectedTubId === 'legacy' ? '2px solid var(--accent-primary)' : '1px solid var(--border-color)',
-                    background: openBulkModal.selectedTubId === 'legacy' ? 'rgba(95,107,255,0.16)' : 'var(--bg-secondary)',
-                    color: 'var(--text-secondary)', fontSize: '0.82rem',
-                  }}
-                >
-                  Old unmarked box (fallback {FULL_BOX_GRAMS} g net)
-                </button>
-              </div>
-            </div>
-
-            {/* Step 2: Fresh Open vs Box Transfer */}
-            <div style={{ marginBottom: '1.25rem' }}>
-              <div style={{ fontSize: '0.82rem', color: 'var(--text-secondary)', marginBottom: '0.45rem', fontWeight: 600 }}>
-                2. How was it opened?
-              </div>
-              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '0.5rem' }}>
-                <button
-                  type="button"
-                  onClick={() => setOpenBulkModal({ ...openBulkModal, mode: 'fresh' })}
-                  style={{
-                    padding: '0.7rem', borderRadius: '8px', cursor: 'pointer', textAlign: 'left',
-                    border: openBulkModal.mode === 'fresh' ? '2px solid #00c853' : '1px solid var(--border-color)',
-                    background: openBulkModal.mode === 'fresh' ? 'rgba(0,200,83,0.14)' : 'var(--bg-secondary)',
-                    color: 'var(--text-primary)',
-                  }}
-                >
-                  <div style={{ fontWeight: 700, fontSize: '0.88rem' }}>🆕 Fresh Open</div>
-                  <div style={{ fontSize: '0.74rem', color: 'var(--text-secondary)', marginTop: '0.2rem' }}>
-                    Old box finished empty (0 g wastage)
-                  </div>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setOpenBulkModal({ ...openBulkModal, mode: 'transfer' })}
-                  style={{
-                    padding: '0.7rem', borderRadius: '8px', cursor: 'pointer', textAlign: 'left',
-                    border: openBulkModal.mode === 'transfer' ? '2px solid #f59e0b' : '1px solid var(--border-color)',
-                    background: openBulkModal.mode === 'transfer' ? 'rgba(245,158,11,0.14)' : 'var(--bg-secondary)',
-                    color: 'var(--text-primary)',
-                  }}
-                >
-                  <div style={{ fontWeight: 700, fontSize: '0.88rem' }}>🔄 Box Transfer</div>
-                  <div style={{ fontSize: '0.74rem', color: 'var(--text-secondary)', marginTop: '0.2rem' }}>
-                    Leftover moved to new box (+{BOX_TRANSFER_WASTAGE_GRAMS} g wastage)
-                  </div>
-                </button>
-              </div>
-            </div>
-
-            <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '0.6rem' }}>
-              <button
-                type="button"
-                onClick={() => setOpenBulkModal(null)}
-                style={{ padding: '0.55rem 1.1rem', borderRadius: '8px', background: 'var(--bg-secondary)', border: '1px solid var(--border-color)', color: 'var(--text-primary)', fontWeight: 600, cursor: 'pointer' }}
-              >
-                Cancel
-              </button>
-              <button
-                type="button"
-                onClick={confirmOpenBulk}
-                disabled={savingBulkAction}
-                style={{ padding: '0.55rem 1.25rem', borderRadius: '8px', background: 'var(--accent-primary)', border: 'none', color: '#fff', fontWeight: 600, cursor: 'pointer' }}
-              >
-                {savingBulkAction ? 'Saving…' : openBulkModal.mode === 'transfer' ? `Confirm Transfer (+${BOX_TRANSFER_WASTAGE_GRAMS}g waste)` : 'Confirm Fresh Open'}
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
-
       {toast && <div className={`${styles.toast} ${styles[toast.type]}`}>{toast.message}</div>}
     </div>
   );

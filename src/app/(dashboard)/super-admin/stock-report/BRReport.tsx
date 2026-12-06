@@ -833,13 +833,16 @@ export function BRReport() {
           const windowDays = hasCompletedWindow
             ? Math.max(1, Math.round((new Date(effTo + 'T00:00:00Z').getTime() - new Date(effFrom + 'T00:00:00Z').getTime()) / 86400000) + 1)
             : numDays;
+          const tubsOpenedInWindow = ((allTubRows || []) as unknown as BulkTub[]).filter(
+            t => t.item_id === f.id && t.opened_date && t.opened_date >= effFrom && t.opened_date <= effTo
+          ).length;
           const allowance = computeBRAllowance({
             soldGrams,
             allowancePercent: f.allowance_percent,
             tastingAllowanceGrams: f.tasting_allowance_grams,
             isRollCake,
             days: windowDays,
-          });
+          }) + (isRollCake ? 0 : tubsOpenedInWindow * BOX_TRANSFER_WASTAGE_GRAMS);
           const netShortage = (gap ?? 0) - allowance;
           const isOver = isCounted && hasAnySales && netShortage > 0;
           const shortageGrams = isOver ? netShortage : 0;
@@ -961,12 +964,15 @@ export function BRReport() {
   const rowsWithCalc = rows.map(r => {
     const pct = flavourAllowMap[r.item_id] ?? r.allowancePercent ?? 5;
     const isRollCake = isRollCakeItem(r.flavour, r.range_name);
+    const tubsOpenedToday = isRollCake
+      ? 0
+      : bulkTubs.filter(t => t.item_id === r.item_id && t.opened_date === date).length;
     const allow = computeBRAllowance({
       soldGrams: r.sold || 0,
       allowancePercent: pct,
       isRollCake,
       days: 1,
-    });
+    }) + tubsOpenedToday * BOX_TRANSFER_WASTAGE_GRAMS;
     const gap = r.gap ?? 0;
     const isCounted = r.opening !== null && r.closing !== null;
     const netShortage = gap - allow;
@@ -1037,12 +1043,12 @@ export function BRReport() {
         <div>
           <h1 className={styles.title}>🍨 Ice Cream Stock Report — {store?.name}</h1>
           <p className={styles.subtitle}>
-            Actual weighed bulks (auto-deducts {EMPTY_BOX_GRAMS} g empty box; legacy fallback = {FULL_BOX_GRAMS} g; Box Transfer = {BOX_TRANSFER_WASTAGE_GRAMS} g wastage).
+            Actual weighed bulks (auto-deducts {EMPTY_BOX_GRAMS} g empty box; +{BOX_TRANSFER_WASTAGE_GRAMS} g allowance buffer per bulk opened for wall-scrape loss).
             {(() => {
               const rcvdTubs = bulkTubs.filter(t => t.source !== 'audit_baseline' && t.received_date >= activeFrom && t.received_date <= activeTo);
               const fillDiff = rcvdTubs.reduce((s, t) => s + Number(t.fill_variance_grams || 0), 0);
-              const transfers = bulkTubs.filter(t => t.opened_mode === 'transfer' && t.opened_date && t.opened_date >= activeFrom && t.opened_date <= activeTo);
-              if (!rcvdTubs.length && !transfers.length) return null;
+              const openedTubs = bulkTubs.filter(t => t.opened_date && t.opened_date >= activeFrom && t.opened_date <= activeTo);
+              if (!rcvdTubs.length && !openedTubs.length) return null;
               return (
                 <span style={{ display: 'block', marginTop: '0.25rem', fontSize: '0.82rem' }}>
                   {rcvdTubs.length > 0 && (
@@ -1050,9 +1056,9 @@ export function BRReport() {
                       📦 Warehouse Fill ({rcvdTubs.length} weighed bulk{rcvdTubs.length > 1 ? 's' : ''}): {fillDiff >= 0 ? '+' : ''}{Math.round(fillDiff)} g vs std
                     </span>
                   )}
-                  {transfers.length > 0 && (
+                  {openedTubs.length > 0 && (
                     <span style={{ color: '#fcd34d', fontWeight: 600 }}>
-                      🔄 Box Transfers: {transfers.length} ({transfers.length * BOX_TRANSFER_WASTAGE_GRAMS} g wastage logged)
+                      🍨 Bulks Opened: {openedTubs.length} (+{openedTubs.length * BOX_TRANSFER_WASTAGE_GRAMS} g wall-scrape allowance buffer)
                     </span>
                   )}
                 </span>
