@@ -235,6 +235,15 @@ export function BRReport() {
     staff_member_id: string | null;
   } | null>(null);
   const [savingEdit, setSavingEdit] = useState(false);
+  const [resetSessionModal, setResetSessionModal] = useState<{
+    session: 'opening' | 'closing';
+    count: number;
+    checked: boolean;
+    confirmText: string;
+  } | null>(null);
+  const [deletingSession, setDeletingSession] = useState(false);
+  const isSuperAdmin = profile?.role === 'super_admin';
+  const isResettableDate = period === '1d' && (date === activeShiftDate || date === prevShiftDate);
   const canEdit = canEditStore(profile, store?.id);
 
   type SalesLineDetail = {
@@ -375,6 +384,28 @@ export function BRReport() {
       open_box_gross: gross,
       staff_member_id: staffId,
     });
+  };
+
+  const handleResetSession = async () => {
+    if (!store || !resetSessionModal || !isSuperAdmin || !isResettableDate) return;
+    if (!resetSessionModal.checked || resetSessionModal.confirmText.trim().toUpperCase() !== 'DELETE') return;
+    setDeletingSession(true);
+    try {
+      const { error: delErr } = await supabase
+        .from('br_flavour_counts')
+        .delete()
+        .eq('store_id', store.id)
+        .eq('count_date', date)
+        .eq('session', resetSessionModal.session);
+      if (delErr) throw delErr;
+      setResetSessionModal(null);
+      await load();
+    } catch (err) {
+      console.error(err);
+      alert(err instanceof Error ? err.message : 'Could not delete session counts.');
+    } finally {
+      setDeletingSession(false);
+    }
   };
 
   const handleSaveEdit = async () => {
@@ -1029,7 +1060,31 @@ export function BRReport() {
             })()}
           </p>
         </div>
-        <div style={{ display: 'flex', gap: '0.5rem', flexWrap: 'wrap' }}>
+        <div style={{ display: 'flex', gap: '0.5rem', flexWrap: 'wrap', alignItems: 'center' }}>
+          {isSuperAdmin && isResettableDate && shiftMeta.openingCount > 0 && (
+            <button
+              type="button"
+              onClick={() => setResetSessionModal({ session: 'opening', count: shiftMeta.openingCount, checked: false, confirmText: '' })}
+              style={{
+                padding: '0.5rem 0.85rem', borderRadius: '8px', cursor: 'pointer', fontSize: '0.82rem', fontWeight: 600,
+                background: 'rgba(239, 68, 68, 0.12)', border: '1px solid rgba(239, 68, 68, 0.4)', color: '#fca5a5',
+              }}
+            >
+              🗑️ Reset Opening ({shiftMeta.openingCount})
+            </button>
+          )}
+          {isSuperAdmin && isResettableDate && shiftMeta.closingCount > 0 && (
+            <button
+              type="button"
+              onClick={() => setResetSessionModal({ session: 'closing', count: shiftMeta.closingCount, checked: false, confirmText: '' })}
+              style={{
+                padding: '0.5rem 0.85rem', borderRadius: '8px', cursor: 'pointer', fontSize: '0.82rem', fontWeight: 600,
+                background: 'rgba(239, 68, 68, 0.12)', border: '1px solid rgba(239, 68, 68, 0.4)', color: '#fca5a5',
+              }}
+            >
+              🗑️ Reset Closing ({shiftMeta.closingCount})
+            </button>
+          )}
           <Link href={`/store/eod-report?date=${date}`} className={styles.secondaryButton} style={{ textDecoration: 'none' }}>
             🖨️ Full Day Summary ({shortDate(date)})
           </Link>
@@ -2054,6 +2109,84 @@ export function BRReport() {
             </div>
           )}
         </>
+      )}
+
+      {/* SUPER ADMIN DOUBLE-VERIFICATION SESSION RESET MODAL */}
+      {isSuperAdmin && isResettableDate && resetSessionModal && (
+        <div style={{
+          position: 'fixed', inset: 0, background: 'rgba(0,0,0,0.72)', backdropFilter: 'blur(3px)',
+          display: 'flex', alignItems: 'center', justifyContent: 'center', zIndex: 1000, padding: '1rem',
+        }}>
+          <div className={styles.card} style={{ width: '100%', maxWidth: 460, padding: '1.5rem', background: 'var(--bg-primary)', border: '1px solid rgba(239,68,68,0.5)' }}>
+            <h3 style={{ margin: '0 0 0.5rem', color: '#f87171' }}>
+              ⚠️ Reset {resetSessionModal.session === 'opening' ? 'Morning / Opening' : 'Closing'} Stock Weigh
+            </h3>
+            <p style={{ fontSize: '0.86rem', color: 'var(--text-secondary)', margin: '0 0 1rem', lineHeight: 1.5 }}>
+              This will permanently delete <strong>{resetSessionModal.count} flavour entries</strong> so the store can weigh again from scratch. Only today or yesterday can be reset.
+            </p>
+
+            <div style={{ padding: '0.75rem 0.9rem', borderRadius: '8px', background: 'rgba(239,68,68,0.08)', border: '1px solid rgba(239,68,68,0.3)', marginBottom: '1rem', fontSize: '0.85rem', display: 'grid', gap: '0.3rem' }}>
+              <div>Store: <strong>{store?.name}</strong></div>
+              <div>Shift Date: <strong>{displayDate(date)} ({date === activeShiftDate ? 'Today' : 'Previous Day'})</strong></div>
+              <div>Session: <strong>{resetSessionModal.session === 'opening' ? '🌅 Opening (Morning)' : '🌙 Closing'}</strong></div>
+              <div>Entries to delete: <strong>{resetSessionModal.count}</strong></div>
+            </div>
+
+            {/* Verification 1: Checkbox */}
+            <label style={{ display: 'flex', alignItems: 'flex-start', gap: '0.5rem', fontSize: '0.84rem', marginBottom: '0.85rem', cursor: 'pointer' }}>
+              <input
+                type="checkbox"
+                checked={resetSessionModal.checked}
+                onChange={e => setResetSessionModal({ ...resetSessionModal, checked: e.target.checked })}
+                style={{ marginTop: '0.15rem' }}
+              />
+              <span>
+                I verified the store (<strong>{store?.name}</strong>), date (<strong>{shortDate(date)}</strong>), and session (<strong>{resetSessionModal.session}</strong>).
+              </span>
+            </label>
+
+            {/* Verification 2: Type DELETE */}
+            <div style={{ marginBottom: '1.25rem' }}>
+              <label style={{ display: 'block', fontSize: '0.82rem', color: 'var(--text-secondary)', marginBottom: '0.35rem' }}>
+                Type <strong style={{ color: '#f87171' }}>DELETE</strong> to unlock confirmation:
+              </label>
+              <input
+                type="text"
+                className={styles.searchInput}
+                style={{ width: '100%' }}
+                placeholder="Type DELETE"
+                value={resetSessionModal.confirmText}
+                onChange={e => setResetSessionModal({ ...resetSessionModal, confirmText: e.target.value })}
+              />
+            </div>
+
+            <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '0.75rem' }}>
+              <button
+                type="button"
+                className={styles.secondaryButton}
+                onClick={() => setResetSessionModal(null)}
+                disabled={deletingSession}
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={handleResetSession}
+                disabled={deletingSession || !resetSessionModal.checked || resetSessionModal.confirmText.trim().toUpperCase() !== 'DELETE'}
+                style={{
+                  padding: '0.55rem 1.15rem', borderRadius: '8px', border: 'none', fontWeight: 700, cursor: 'pointer',
+                  background: !resetSessionModal.checked || resetSessionModal.confirmText.trim().toUpperCase() !== 'DELETE'
+                    ? 'rgba(239,68,68,0.25)'
+                    : '#dc2626',
+                  color: '#fff',
+                  opacity: !resetSessionModal.checked || resetSessionModal.confirmText.trim().toUpperCase() !== 'DELETE' ? 0.55 : 1,
+                }}
+              >
+                {deletingSession ? 'Deleting…' : `Delete ${resetSessionModal.session === 'opening' ? 'Opening' : 'Closing'} Session`}
+              </button>
+            </div>
+          </div>
+        </div>
       )}
 
       {/* EDIT MODAL FOR 1D / PERIOD SHIFT */}
