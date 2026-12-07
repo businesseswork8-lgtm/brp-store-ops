@@ -16,6 +16,7 @@ import { canEditStore, useActiveStore } from '@/lib/hooks/useActiveStore';
 import { istDate, addDays } from '@/lib/dates';
 import styles from './page.module.css';
 import { isBRStore } from '@/lib/br';
+import { isPancakesStore } from '@/lib/pancakes';
 
 type Parsed = ParsedPOSReport & { fileName: string };
 type Usage = ParsedConsumption & { fileName: string };
@@ -441,7 +442,7 @@ export default function UploadPage() {
             <h1 className={styles.title}>Upload Rista Files</h1>
             <span className={styles.storeBadge}>🏪 {store.name}</span>
           </div>
-          {isBRStore(store) ? (
+          {isBRStore(store) || isPancakesStore(store) ? (
             <p className={styles.subtitle}>
               At closing, download from Rista and upload:
               <br />
@@ -575,7 +576,9 @@ export default function UploadPage() {
             : 'Tap to choose file(s) from phone, or drag here'}
         </h3>
         <p className={styles.dropSubtitle}>
-          Pick Sales Summary, Sales By Items, Consumption Variance, or Weekly Discounts By Transaction (Mon–Sun).
+          {isBRStore(store) || isPancakesStore(store)
+            ? 'Pick Sales Summary, Sales By Items, or Weekly Discounts By Transaction (Mon–Sun).'
+            : 'Pick Sales Summary, Sales By Items, Consumption Variance, or Weekly Discounts By Transaction (Mon–Sun).'}
         </p>
       </div>
 

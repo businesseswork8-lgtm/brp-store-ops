@@ -7,6 +7,7 @@ import { useActiveStore } from '@/lib/hooks/useActiveStore';
 import { istDate, addDays, displayDate, shortDate, formatDateTime, formatTime } from '@/lib/dates';
 import styles from '../store.module.css';
 import { isBRStore, isRollCakeItem, computeBRAllowance, computeBRItemStockValue, toReportRows, BRReportRow, grams, signedGrams, repairLateNightBRCounts } from '@/lib/br';
+import { isPancakesStore, PancakeReportRow, PANCAKE_STATUS, formatQty, signedQty } from '@/lib/pancakes';
 
 export default function EODReportPage() {
   const { supabase, store: activeStore, stores, selectStore, profile, loading: storeLoading } = useActiveStore();
@@ -25,12 +26,14 @@ export default function EODReportPage() {
   const [openingWeighInfo, setOpeningWeighInfo] = useState<{ count: number; time: string | null; sub?: string } | null>(null);
   const [closingWeighInfo, setClosingWeighInfo] = useState<{ count: number; time: string | null } | null>(null);
   const [usageUploadInfo, setUsageUploadInfo] = useState<{ time: string | null } | null>(null);
+  const [salesItemsUploaded, setSalesItemsUploaded] = useState<{ uploaded: boolean; time: string | null }>({ uploaded: false, time: null });
 
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   const [varianceAlerts, setVarianceAlerts] = useState<any[]>([]);
   const [stockNote, setStockNote] = useState<string | null>(null);
   const [stockError, setStockError] = useState<string | null>(null);
   const [brRows, setBrRows] = useState<BRReportRow[] | null>(null);
+  const [pancakeRows, setPancakeRows] = useState<PancakeReportRow[] | null>(null);
   const [closingStockVal, setClosingStockVal] = useState<{ total: number; breakdown: string } | null>(null);
 
   // Support ?date=YYYY-MM-DD from All Stores links
@@ -49,6 +52,7 @@ export default function EODReportPage() {
     setLoading(true);
     const storeId = activeStore.id;
     const isBR = isBRStore(activeStore);
+    const isPancakes = isPancakesStore(activeStore);
 
     if (isBR) {
       await repairLateNightBRCounts(supabase, storeId);
@@ -107,6 +111,7 @@ export default function EODReportPage() {
         return { ...r, allowance: allow };
       });
       setBrRows(parsedBrRows);
+      setPancakeRows(null);
 
       if (closingRows && closingRows.length > 0) {
         const byCat: Record<string, number> = {};
@@ -140,12 +145,69 @@ export default function EODReportPage() {
       } else {
         setClosingStockVal(null);
       }
+    } else if (isPancakes) {
+      setBrRows(null);
+      setClosingStockVal(null);
+      const [{ data: pRep, error: pErr }, { data: pTodayCounts }, { data: pPrevCounts }] = await Promise.all([
+        supabase.rpc('pancake_period_report', { p_store_id: storeId, p_from: selectedDate, p_to: selectedDate }),
+        supabase.from('pancake_stock_counts').select('item_id, session, created_at, updated_at')
+          .eq('store_id', storeId).eq('count_date', selectedDate),
+        supabase.from('pancake_stock_counts').select('count_date, created_at, updated_at')
+          .eq('store_id', storeId).eq('session', 'closing').lt('count_date', selectedDate)
+          .order('count_date', { ascending: false }).limit(50),
+      ]);
+      if (pErr) {
+        setStockError(pErr.message);
+        setPancakeRows([]);
+      } else {
+        setStockError(null);
+        setPancakeRows(((pRep || []) as PancakeReportRow[]).map(r => ({
+          ...r,
+          opening: r.opening === null ? null : Number(r.opening),
+          closing: r.closing === null ? null : Number(r.closing),
+          used: r.used === null ? null : Number(r.used),
+          expected_closing: r.expected_closing === null ? null : Number(r.expected_closing),
+          gap: r.gap === null ? null : Number(r.gap),
+          received: Number(r.received || 0),
+          prep_in: Number(r.prep_in || 0),
+          prep_out: Number(r.prep_out || 0),
+          sold: Number(r.sold || 0),
+          wasted: Number(r.wasted || 0),
+          allowance: Number(r.allowance || 0),
+          allowance_percent: Number(r.allowance_percent || 0),
+        })));
+      }
+
+      const prevDate = pPrevCounts && pPrevCounts.length > 0 ? (pPrevCounts[0] as { count_date: string }).count_date : null;
+      const prevRowsForDate = prevDate ? (pPrevCounts as { count_date: string; created_at: string; updated_at: string }[]).filter(c => c.count_date === prevDate) : [];
+      const prevTime = prevRowsForDate.reduce<string | null>((acc, c) => {
+        const t = c.updated_at || c.created_at;
+        return !acc || (t && t > acc) ? t : acc;
+      }, null);
+      setOpeningWeighInfo(
+        prevDate
+          ? { count: prevRowsForDate.length, time: prevTime, sub: `From ${shortDate(prevDate)} closing weigh` }
+          : null
+      );
+
+      const closeRows = ((pTodayCounts || []) as { session: string; created_at: string; updated_at: string }[]).filter(c => c.session === 'closing');
+      const closeTime = closeRows.reduce<string | null>((acc, c) => {
+        const t = c.updated_at || c.created_at;
+        return !acc || (t && t > acc) ? t : acc;
+      }, null);
+      setClosingWeighInfo(closeRows.length > 0 ? { count: closeRows.length, time: closeTime } : null);
+      setUsageUploadInfo(null);
     } else {
       setBrRows(null);
+      setPancakeRows(null);
       setClosingStockVal(null);
     }
 
     setPosSales(salesData && salesData.has_summary !== false ? salesData : null);
+    setSalesItemsUploaded({
+      uploaded: Boolean(salesData?.has_items),
+      time: salesData?.has_items ? (salesData.updated_at || salesData.created_at || null) : null,
+    });
 
     const m = cash?.find(c => c.tally_type === 'morning');
     const e = cash?.find(c => c.tally_type === 'evening');
@@ -179,8 +241,8 @@ export default function EODReportPage() {
         setClosingWeighInfo(null);
       }
       setUsageUploadInfo(null);
-    } else {
-      // 99 Pancakes: previous closing count is opening baseline; today's stock_counts is closing count
+    } else if (!isPancakes) {
+      // Generic store: previous closing count is opening baseline; today's stock_counts is closing count
       const prevDate = generalPrevCounts && generalPrevCounts.length > 0 ? (generalPrevCounts[0] as any).count_date : null;
       const prevRowsForDate = prevDate ? (generalPrevCounts as any[]).filter(c => c.count_date === prevDate) : [];
       const prevTime = prevRowsForDate.reduce<string | null>((acc, c) => (!acc || (c.created_at && c.created_at > acc) ? c.created_at : acc), null);
@@ -200,20 +262,25 @@ export default function EODReportPage() {
       setUsageUploadInfo(uRows.length > 0 ? { time: uTime } : null);
     }
 
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    const rows = ((rpcData as any[]) || []);
-    setStockError(rpcErr ? rpcErr.message : null);
+    if (!isBR && !isPancakes) {
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      const rows = ((rpcData as any[]) || []);
+      setStockError(rpcErr ? rpcErr.message : null);
 
-    // Items counted on this day, checked against their previous count
-    const today = rows.filter(r => r.closing_date === selectedDate);
-    setVarianceAlerts(today.filter(r => r.status === 'SHORT' || r.status === 'CHECK_RECEIVED'));
-    const incomplete = today.filter(r => ['SALES_DATA_MISSING', 'NO_SKU', 'UNIT_MISMATCH'].includes(r.status)).length;
-    setStockNote(
-      rpcErr ? null
-      : today.length === 0 ? 'No stock was counted on this day (or items have no earlier count yet).'
-      : incomplete ? `${incomplete} item(s) can't be checked yet — Rista usage not uploaded for some days, or item not linked to Rista.`
-      : null
-    );
+      // Items counted on this day, checked against their previous count
+      const today = rows.filter(r => r.closing_date === selectedDate);
+      setVarianceAlerts(today.filter(r => r.status === 'SHORT' || r.status === 'CHECK_RECEIVED'));
+      const incomplete = today.filter(r => ['SALES_DATA_MISSING', 'NO_SKU', 'UNIT_MISMATCH'].includes(r.status)).length;
+      setStockNote(
+        rpcErr ? null
+        : today.length === 0 ? 'No stock was counted on this day (or items have no earlier count yet).'
+        : incomplete ? `${incomplete} item(s) can't be checked yet — Rista usage not uploaded for some days, or item not linked to Rista.`
+        : null
+      );
+    } else {
+      setVarianceAlerts([]);
+      setStockNote(null);
+    }
     setLoading(false);
   }, [supabase, activeStore, selectedDate, storeLoading]);
 
@@ -243,6 +310,7 @@ export default function EODReportPage() {
   };
 
   const isBR = isBRStore(activeStore);
+  const isPancakes = isPancakesStore(activeStore);
   const isAdminUser = profile?.role === 'super_admin' || profile?.role === 'admin';
 
   return (
@@ -570,8 +638,26 @@ export default function EODReportPage() {
                 </div>
               </div>
 
-              {/* Rista Usage Upload (for 99 Pancakes) */}
-              {!isBR && (
+              {/* Rista Sales By Items (for BR & 99 Pancakes) or Consumption Variance (generic stores) */}
+              {isBR || isPancakes ? (
+                <div className={`${styles.timelineItem} ${salesItemsUploaded.uploaded ? styles.timelineItemDone : ''}`}>
+                  <div className={styles.timelineHeader}>
+                    <span className={styles.timelineLabel}>📊 Sales By Items Upload</span>
+                    {salesItemsUploaded.uploaded && salesItemsUploaded.time ? (
+                      <span className={styles.timelineTime}>{formatDateTime(salesItemsUploaded.time)}</span>
+                    ) : salesItemsUploaded.uploaded ? (
+                      <span className={styles.timelineTime}>Uploaded</span>
+                    ) : (
+                      <span className={styles.timelineTimeMissing}>Not uploaded</span>
+                    )}
+                  </div>
+                  <div className={styles.timelineMeta}>
+                    {salesItemsUploaded.uploaded
+                      ? 'Sales By Items matched directly to recipes'
+                      : 'Required to match sales to stock usage'}
+                  </div>
+                </div>
+              ) : (
                 <div className={`${styles.timelineItem} ${usageUploadInfo ? styles.timelineItemDone : ''}`}>
                   <div className={styles.timelineHeader}>
                     <span className={styles.timelineLabel}>📊 Rista Usage Upload</span>
@@ -816,8 +902,63 @@ export default function EODReportPage() {
             );
           })()}
 
-          {/* Section 3: Stock Variance & Audit Highlights (Non-BR stores) */}
-          {!brRows && (
+          {/* Section 3 (99 Pancakes): kitchen ingredients matched from Sales By Items */}
+          {pancakeRows && (() => {
+            const noSales = pancakeRows.some(r => r.status === 'NO_SALES');
+            const counted = pancakeRows.filter(r => r.opening !== null && r.closing !== null).length;
+            const issues = noSales ? [] : pancakeRows.filter(r => r.status === 'OVER' || r.status === 'CHECK');
+            return (
+              <div className={styles.card}>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '0.5rem', flexWrap: 'wrap', gap: '0.5rem' }}>
+                  <h3 style={{ margin: 0, color: 'var(--accent-primary)' }}>3. Kitchen Stock &amp; Shortage</h3>
+                  <Link href={`/super-admin/stock-report?date=${selectedDate}`} className={styles.backLink} style={{ padding: '0.3rem 0.7rem', fontSize: '0.8rem' }}>
+                    Full Stock Report →
+                  </Link>
+                </div>
+                <div style={{ color: 'var(--text-secondary)', marginBottom: '0.75rem' }}>
+                  {counted} of {pancakeRows.length} tracked ingredients have both previous closing and today&apos;s closing weigh. Usage is matched directly from Rista Sales By Items.
+                </div>
+                {stockError ? (
+                  <div style={{ color: 'var(--danger)' }}>Could not check stock: {stockError}</div>
+                ) : noSales ? (
+                  <div style={{ color: 'var(--warning)' }}>⚠ Sales By Items not uploaded for {selectedDate} — ingredients can&apos;t be checked yet.</div>
+                ) : counted === 0 ? (
+                  <div style={{ color: 'var(--text-secondary)' }}>No closing stock weighed for {selectedDate} yet.</div>
+                ) : issues.length === 0 ? (
+                  <div style={{ color: 'var(--success)' }}>✓ Every weighed ingredient is within its allowance!</div>
+                ) : (
+                  <table className={styles.table}>
+                    <thead>
+                      <tr><th>Item</th><th>Used</th><th>Sold</th><th>Prep</th><th>Wasted</th><th>Gap</th><th>Allowance</th><th>Status</th></tr>
+                    </thead>
+                    <tbody>
+                      {issues.map(r => {
+                        const st = PANCAKE_STATUS[r.status];
+                        const netPrep = r.prep_in - r.prep_out;
+                        return (
+                          <tr key={r.item_id} style={{ background: r.status === 'OVER' ? 'rgba(255,23,68,0.08)' : undefined }}>
+                            <td style={{ fontWeight: 600 }}>{r.item_name}</td>
+                            <td>{formatQty(r.used, r.uom)}</td>
+                            <td>{formatQty(r.sold, r.uom)}</td>
+                            <td>{netPrep !== 0 ? signedQty(netPrep, r.uom) : '—'}</td>
+                            <td>{r.wasted ? formatQty(r.wasted, r.uom) : '—'}</td>
+                            <td style={{ fontWeight: 700, color: r.status === 'OVER' ? 'var(--danger)' : 'var(--warning)' }}>
+                              {signedQty(r.gap, r.uom)}
+                            </td>
+                            <td>{formatQty(r.allowance, r.uom)}</td>
+                            <td><span className={r.status === 'OVER' ? styles.badgeDanger : styles.badge}>{st.label}</span></td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                )}
+              </div>
+            );
+          })()}
+
+          {/* Section 3: Stock Variance & Audit Highlights (Generic stores) */}
+          {!brRows && !pancakeRows && (
             <div className={styles.card}>
               <h3 style={{ margin: '0 0 1rem 0', color: 'var(--accent-primary)' }}>3. Stock Short</h3>
               {stockError ? (
