@@ -40,13 +40,14 @@ interface UserProfile {
   store_access: string[];
   is_active: boolean;
   can_edit?: boolean;
+  can_manage_staff?: boolean;
   created_at: string;
 }
 
 export default function UserAndStaffManagementPage() {
   const [supabase] = useState(() => createClient());
   const [myId, setMyId] = useState<string | null>(null);
-  const [myProfile, setMyProfile] = useState<{ id: string; role: string; can_edit?: boolean; store_access?: string[] | null } | null>(null);
+  const [myProfile, setMyProfile] = useState<{ id: string; role: string; can_edit?: boolean; can_manage_staff?: boolean; store_access?: string[] | null } | null>(null);
 
   const [activeTab, setActiveTab] = useState<'staff' | 'users' | 'stores'>('staff');
   const [brands, setBrands] = useState<Brand[]>([]);
@@ -56,7 +57,12 @@ export default function UserAndStaffManagementPage() {
   const [loading, setLoading] = useState(true);
 
   const isSuperAdmin = myProfile?.role === 'super_admin';
-  const canManageStaff = isSuperAdmin || (myProfile?.role === 'admin' && Boolean(myProfile?.can_edit));
+  const canManageStaff =
+    isSuperAdmin ||
+    (myProfile?.role === 'admin' &&
+      (typeof myProfile?.can_manage_staff === 'boolean'
+        ? myProfile.can_manage_staff
+        : Boolean(myProfile?.can_edit)));
 
   // Search filter
   const [search, setSearch] = useState('');
@@ -86,17 +92,19 @@ export default function UserAndStaffManagementPage() {
     role: 'store',
     store_access: [] as string[],
     can_edit: false,
+    can_manage_staff: false,
   });
   const [showNewUserPassword, setShowNewUserPassword] = useState(false);
 
 
   // User Profile Edit Mode
   const [editingUserId, setEditingUserId] = useState<string | null>(null);
-  const [editUserForm, setEditUserForm] = useState<{ full_name: string; role: string; store_access: string[]; can_edit: boolean }>({
+  const [editUserForm, setEditUserForm] = useState<{ full_name: string; role: string; store_access: string[]; can_edit: boolean; can_manage_staff: boolean }>({
     full_name: '',
     role: 'store',
     store_access: [],
     can_edit: false,
+    can_manage_staff: false,
   });
 
   // Store Add / Edit State
@@ -127,13 +135,20 @@ export default function UserAndStaffManagementPage() {
     const { data: { user } } = await supabase.auth.getUser();
     setMyId(user?.id || null);
 
-    let currentProfile: { id: string; role: string; can_edit?: boolean; store_access?: string[] | null } | null = null;
+    let currentProfile: { id: string; role: string; can_edit?: boolean; can_manage_staff?: boolean; store_access?: string[] | null } | null = null;
     if (user) {
-      const { data: prof } = await supabase
+      let { data: prof, error: profErr } = await supabase
         .from('profiles')
-        .select('id, role, can_edit, store_access')
+        .select('id, role, can_edit, can_manage_staff, store_access')
         .eq('id', user.id)
         .single();
+      if (profErr && /can_manage_staff/i.test(profErr.message)) {
+        ({ data: prof } = await supabase
+          .from('profiles')
+          .select('id, role, can_edit, store_access')
+          .eq('id', user.id)
+          .single());
+      }
       if (prof) {
         currentProfile = prof;
         setMyProfile(prof);
@@ -321,6 +336,7 @@ export default function UserAndStaffManagementPage() {
         role: newUser.role,
         store_access: newUser.store_access,
         can_edit: newUser.can_edit,
+        can_manage_staff: newUser.can_manage_staff,
       }),
     });
     const result = await res.json().catch(() => ({}));
@@ -329,7 +345,7 @@ export default function UserAndStaffManagementPage() {
       return;
     }
     setIsAddingUser(false);
-    setNewUser({ full_name: '', email: '', password: '', role: 'store', store_access: [], can_edit: false });
+    setNewUser({ full_name: '', email: '', password: '', role: 'store', store_access: [], can_edit: false, can_manage_staff: false });
     fetchData();
     alert(`Login ${newUser.email} created.`);
   }
@@ -374,15 +390,35 @@ export default function UserAndStaffManagementPage() {
       alert("You can't change your own role. Ask another Super Admin.");
       return;
     }
-    const { error } = await supabase
+    const nextCanEdit = editUserForm.role === 'admin' ? editUserForm.can_edit : editUserForm.role === 'super_admin';
+    const nextCanManageStaff = editUserForm.role === 'admin' ? editUserForm.can_manage_staff : editUserForm.role === 'super_admin';
+    let { error } = await supabase
       .from('profiles')
       .update({
         full_name: editUserForm.full_name.trim(),
         role: editUserForm.role,
         store_access: editUserForm.store_access,
-        can_edit: editUserForm.role === 'admin' ? editUserForm.can_edit : editUserForm.role === 'super_admin',
+        can_edit: nextCanEdit,
+        can_manage_staff: nextCanManageStaff,
       })
       .eq('id', userId);
+
+    // Fallback if migration 047_admin_manage_staff_permission.sql hasn't been applied yet
+    if (error && /can_manage_staff/i.test(error.message)) {
+      if (editUserForm.role === 'admin' && nextCanManageStaff !== nextCanEdit) {
+        alert('Setting "Can manage staff" independently requires running database migration 047_admin_manage_staff_permission.sql in Supabase first.');
+        return;
+      }
+      ({ error } = await supabase
+        .from('profiles')
+        .update({
+          full_name: editUserForm.full_name.trim(),
+          role: editUserForm.role,
+          store_access: editUserForm.store_access,
+          can_edit: nextCanEdit,
+        })
+        .eq('id', userId));
+    }
 
     if (!error) {
       setEditingUserId(null);
@@ -925,6 +961,14 @@ export default function UserAndStaffManagementPage() {
                     />
                     Allowed to edit store entries
                   </label>
+                  <label style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', marginTop: '0.5rem', cursor: 'pointer' }}>
+                    <input
+                      type="checkbox"
+                      checked={newUser.can_manage_staff}
+                      onChange={e => setNewUser({ ...newUser, can_manage_staff: e.target.checked })}
+                    />
+                    Allowed to create staff &amp; assign stores
+                  </label>
                 </>
               )}
               {newUser.role === 'store' && (
@@ -986,18 +1030,39 @@ export default function UserAndStaffManagementPage() {
                             </select>
                           ) : null}
                           {isEditing && editUserForm.role === 'admin' && (
-                            <label style={{ display: 'flex', alignItems: 'center', gap: '0.4rem', fontSize: '0.85rem', marginTop: '0.4rem' }}>
-                              <input
-                                type="checkbox"
-                                checked={editUserForm.can_edit}
-                                onChange={e => setEditUserForm({ ...editUserForm, can_edit: e.target.checked })}
-                              />
-                              Allowed to edit
-                            </label>
+                            <div style={{ display: 'flex', flexDirection: 'column', gap: '0.35rem', marginTop: '0.4rem' }}>
+                              <label style={{ display: 'flex', alignItems: 'center', gap: '0.4rem', fontSize: '0.85rem', cursor: 'pointer' }}>
+                                <input
+                                  type="checkbox"
+                                  checked={editUserForm.can_edit}
+                                  onChange={e => setEditUserForm({ ...editUserForm, can_edit: e.target.checked })}
+                                />
+                                Allowed to edit
+                              </label>
+                              <label style={{ display: 'flex', alignItems: 'center', gap: '0.4rem', fontSize: '0.85rem', cursor: 'pointer' }}>
+                                <input
+                                  type="checkbox"
+                                  checked={editUserForm.can_manage_staff}
+                                  onChange={e => setEditUserForm({ ...editUserForm, can_manage_staff: e.target.checked })}
+                                />
+                                Can manage staff
+                              </label>
+                            </div>
                           )}
                           {!isEditing && (
                             <span className={`${styles.badge} ${user.role === 'super_admin' ? styles.roleSuperAdmin : user.role === 'admin' ? styles.roleAdmin : styles.roleStore}`}>
-                              {user.role === 'super_admin' ? 'Super Admin' : user.role === 'admin' ? (user.can_edit ? 'Admin (can edit)' : 'Admin (view only)') : 'Store'}
+                              {user.role === 'super_admin'
+                                ? 'Super Admin'
+                                : user.role === 'admin'
+                                  ? (() => {
+                                      const canEditEntries = Boolean(user.can_edit);
+                                      const canStaff = typeof user.can_manage_staff === 'boolean' ? user.can_manage_staff : canEditEntries;
+                                      if (canEditEntries && canStaff) return 'Admin (can edit · manage staff)';
+                                      if (canEditEntries) return 'Admin (can edit)';
+                                      if (canStaff) return 'Admin (manage staff)';
+                                      return 'Admin (view only)';
+                                    })()
+                                  : 'Store'}
                             </span>
                           )}
                           {!user.is_active && <div style={{ color: 'var(--danger)', fontSize: '0.8rem', marginTop: '0.25rem' }}>Login turned off</div>}
@@ -1055,6 +1120,7 @@ export default function UserAndStaffManagementPage() {
                                     role: user.role || 'store',
                                     store_access: user.store_access || [],
                                     can_edit: Boolean(user.can_edit),
+                                    can_manage_staff: typeof user.can_manage_staff === 'boolean' ? user.can_manage_staff : Boolean(user.can_edit),
                                   });
                                 }}
                               >

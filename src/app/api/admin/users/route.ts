@@ -15,7 +15,7 @@ async function requireSuperAdmin() {
   return profile?.role === 'super_admin' && profile.is_active ? user : null
 }
 
-/** Create a login. Body: { email, password, full_name, role, store_access, can_edit } */
+/** Create a login. Body: { email, password, full_name, role, store_access, can_edit, can_manage_staff } */
 export async function POST(request: NextRequest) {
   if (!(await requireSuperAdmin())) {
     return NextResponse.json({ error: 'Only a Super Admin can create logins.' }, { status: 403 })
@@ -28,6 +28,7 @@ export async function POST(request: NextRequest) {
   const role: Role = ROLES.includes(body?.role) ? body.role : 'store'
   const storeAccess: string[] = Array.isArray(body?.store_access) ? body.store_access.map(String) : []
   const canEdit = role === 'admin' ? Boolean(body?.can_edit) : role === 'super_admin'
+  const canManageStaff = role === 'admin' ? Boolean(body?.can_manage_staff) : role === 'super_admin'
 
   if (!email || !fullName || password.length < 8) {
     return NextResponse.json({ error: 'Name, email and a password of at least 8 characters are required.' }, { status: 400 })
@@ -52,15 +53,35 @@ export async function POST(request: NextRequest) {
   }
 
   // The signup trigger creates a basic profile; set role and access here
-  const { error: profErr } = await admin.from('profiles').upsert({
+  let { error: profErr } = await admin.from('profiles').upsert({
     id: created.user.id,
     email,
     full_name: fullName,
     role,
     store_access: storeAccess,
     can_edit: canEdit,
+    can_manage_staff: canManageStaff,
     is_active: true,
   })
+  // Fallback if migration 047_admin_manage_staff_permission.sql hasn't been applied yet
+  if (profErr && /can_manage_staff/i.test(profErr.message)) {
+    if (role === 'admin' && canManageStaff && !canEdit) {
+      await admin.auth.admin.deleteUser(created.user.id)
+      return NextResponse.json(
+        { error: 'Granting staff-only management requires running migration 047_admin_manage_staff_permission.sql in Supabase first.' },
+        { status: 500 }
+      )
+    }
+    ({ error: profErr } = await admin.from('profiles').upsert({
+      id: created.user.id,
+      email,
+      full_name: fullName,
+      role,
+      store_access: storeAccess,
+      can_edit: canEdit,
+      is_active: true,
+    }))
+  }
   if (profErr) {
     await admin.auth.admin.deleteUser(created.user.id)
     return NextResponse.json({ error: 'Login created but profile failed: ' + profErr.message }, { status: 500 })

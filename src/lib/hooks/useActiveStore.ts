@@ -4,7 +4,7 @@ import { useCallback, useEffect, useState } from 'react'
 import { createClient } from '@/lib/supabase/client'
 
 export type ActiveStore = { id: string; name: string; code: string; brand_id: string; rista_branch_name?: string | null }
-export type MyProfile = { id: string; role: 'store' | 'admin' | 'super_admin'; full_name: string | null; store_access: string[] | null; can_edit?: boolean }
+export type MyProfile = { id: string; role: 'store' | 'admin' | 'super_admin'; full_name: string | null; store_access: string[] | null; can_edit?: boolean; can_manage_staff?: boolean }
 
 const KEY = 'selectedStore'
 
@@ -57,8 +57,9 @@ export function useActiveStore() {
     const { data: { user } } = await supabase.auth.getUser()
     if (!user) { setLoading(false); return }
 
-    // Note: falls back gracefully if migration 004 has not been run yet
-    let { data: prof, error: profErr } = await supabase.from('profiles').select('id, role, full_name, store_access, can_edit').eq('id', user.id).single()
+    // Note: falls back gracefully if migrations 004 / 047 have not been run yet
+    let { data: prof, error: profErr } = await supabase.from('profiles').select('id, role, full_name, store_access, can_edit, can_manage_staff').eq('id', user.id).single()
+    if (profErr) ({ data: prof, error: profErr } = await supabase.from('profiles').select('id, role, full_name, store_access, can_edit').eq('id', user.id).single())
     if (profErr) ({ data: prof } = await supabase.from('profiles').select('id, role, full_name, store_access').eq('id', user.id).single())
     const withBranch = await supabase.from('stores').select('id, name, code, brand_id, rista_branch_name').eq('is_active', true).order('name')
     let storeRows: unknown[] | null = withBranch.data

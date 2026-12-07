@@ -32,6 +32,7 @@ export interface Profile {
   email: string
   store_access: string[]
   can_edit?: boolean
+  can_manage_staff?: boolean
   is_active: boolean
   created_at: string
   updated_at: string
