@@ -3,6 +3,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import Link from 'next/link';
 import { StockTabs } from '@/components/store/StockTabs';
+import { BRNonBulkInward } from '@/components/store/BRNonBulkInward';
 import { displayUnit, fromDisplay, toDisplay } from '@/lib/stock/units';
 import styles from '../store.module.css';
 import { canEditStore, useActiveStore } from '@/lib/hooks/useActiveStore';
@@ -1662,6 +1663,15 @@ export default function DeliveriesPage() {
             </div>
           </div>
         </div>
+      )}
+
+      {isBRStore(store) && store && (
+        <BRNonBulkInward
+          supabase={supabase}
+          storeId={store.id}
+          staffList={staffList}
+          canManageAllDates={canEdit}
+        />
       )}
 
       {toast && <div className={`${styles.toast} ${styles[toast.type]}`}>{toast.message}</div>}
