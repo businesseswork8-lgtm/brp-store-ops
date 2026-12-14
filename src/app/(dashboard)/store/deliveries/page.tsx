@@ -3,7 +3,12 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import Link from 'next/link';
 import { StockTabs } from '@/components/store/StockTabs';
-import { BRNonBulkInward } from '@/components/store/BRNonBulkInward';
+import {
+  NonBulkMovement,
+  NonBulkStockItem,
+  STOCK_CATEGORY_META,
+  STOCK_CATEGORY_ORDER,
+} from '@/lib/stock/br-nonbulk';
 import { displayUnit, fromDisplay, toDisplay } from '@/lib/stock/units';
 import styles from '../store.module.css';
 import { canEditStore, useActiveStore } from '@/lib/hooks/useActiveStore';
@@ -64,6 +69,7 @@ type Delivery = {
 
 type EditModalState = {
   id: string;
+  isNonBulk?: boolean;
   itemId: string;
   itemName: string;
   isBox: boolean;
@@ -79,6 +85,8 @@ type EditModalState = {
   staff_member_id: string;
   po_reference: string;
 };
+
+const BR_INWARD_CATS = ['All', ...STOCK_CATEGORY_ORDER] as const;
 
 export default function DeliveriesPage() {
   const { supabase, store, profile, loading: storeLoading } = useActiveStore();
@@ -119,6 +127,11 @@ export default function DeliveriesPage() {
   const [selectedOutTubIds, setSelectedOutTubIds] = useState<Record<string, string[]>>({});
   // All tracked bulk tubs for this BR store
   const [allTubs, setAllTubs] = useState<BulkTub[]>([]);
+  // Non-bulk sellable products & movements for BR stores (Prepack, Cakes, Sticks & Bars, Bakery & Waffles, Syrups & Spreads)
+  const [nonBulkItems, setNonBulkItems] = useState<NonBulkStockItem[]>([]);
+  const [nonBulkMovements, setNonBulkMovements] = useState<NonBulkMovement[]>([]);
+  const [nonBulkQty, setNonBulkQty] = useState<Record<string, string>>({});
+  const [catFilter, setCatFilter] = useState<string>('All');
 
   // Search filter for dates list
   const [dateSearch, setDateSearch] = useState('');
@@ -204,9 +217,9 @@ export default function DeliveriesPage() {
     });
   };
 
-  // Fetch all deliveries & bulk tubs for the store
-  const fetchDeliveries = useCallback(async (storeId: string) => {
-    const [{ data, error }, { data: tubRows }] = await Promise.all([
+  // Fetch all deliveries, bulk tubs, and (for BR) non-bulk stock movements
+  const fetchDeliveries = useCallback(async (storeId: string, brStore = false) => {
+    const [{ data, error }, { data: tubRows }, nbMovRes] = await Promise.all([
       supabase
         .from('purchase_orders')
         .select('id, store_id, item_id, entry_date, quantity, boxes, movement, created_at, po_reference, staff_member_id, items(id, name, uom, tare_grams, full_box_grams, rista_unit), staff_members(id, name)')
@@ -221,6 +234,15 @@ export default function DeliveriesPage() {
         .order('received_date', { ascending: true })
         .order('created_at', { ascending: true })
         .limit(5000),
+      brStore
+        ? supabase
+            .from('br_nonbulk_movements')
+            .select('id, store_id, nonbulk_item_id, entry_date, movement, quantity, po_reference, staff_member_id, created_at, staff_members(name)')
+            .eq('store_id', storeId)
+            .order('entry_date', { ascending: false })
+            .order('created_at', { ascending: false })
+            .limit(3000)
+        : Promise.resolve({ data: [] }),
     ]);
 
     if (error) {
@@ -229,6 +251,7 @@ export default function DeliveriesPage() {
     }
     setAllDeliveries((data || []) as unknown as Delivery[]);
     setAllTubs((tubRows || []) as unknown as BulkTub[]);
+    setNonBulkMovements((nbMovRes.data || []) as unknown as NonBulkMovement[]);
   }, [supabase]);
 
   // Initial load
@@ -245,21 +268,31 @@ export default function DeliveriesPage() {
       setStaff('');
       setNote('');
       setQty({});
+      setNonBulkQty({});
+      setCatFilter('All');
       setBoxWeights({});
       setSelectedOutTubIds({});
       setEditItem(null);
       setCustomNewDate('');
     }
-    const [st, { data: itemRows }] = await Promise.all([
+    const br = isBRStore(store);
+    const [st, { data: itemRows }, nbStockRes] = await Promise.all([
       fetchStoreStaff(supabase, store.id),
       supabase.from('items')
         .select('id, name, uom, tare_grams, full_box_grams, rista_unit, item_categories!inner(brand_id, is_flavour, name)')
         .eq('is_active', true)
         .eq('item_categories.brand_id', store.brand_id)
         .order('name'),
+      br
+        ? supabase
+            .from('br_nonbulk_stock')
+            .select('*')
+            .eq('store_id', store.id)
+            .order('sort_order', { ascending: true })
+            .order('item_name', { ascending: true })
+        : Promise.resolve({ data: [] }),
     ]);
 
-    const br = isBRStore(store);
     const rows = (itemRows || []).filter(i => {
       if (!br) return true;
       const cat = (i as unknown as { item_categories: { is_flavour: boolean; name?: string } }).item_categories;
@@ -278,8 +311,16 @@ export default function DeliveriesPage() {
         rista_unit: i.rista_unit,
       };
     }));
+    setNonBulkItems(
+      ((nbStockRes.data || []) as unknown as NonBulkStockItem[]).map(r => ({
+        ...r,
+        pack_size: Number(r.pack_size) || 1,
+        quantity: Number(r.quantity) || 0,
+        tjuk_price: Number(r.tjuk_price) || 0,
+      }))
+    );
 
-    await fetchDeliveries(store.id);
+    await fetchDeliveries(store.id, br);
     setLoading(false);
   }, [supabase, store, fetchDeliveries]);
 
@@ -288,15 +329,32 @@ export default function DeliveriesPage() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [store?.id]);
 
-  // Group deliveries by entry_date to show all dates stock was received
+  const nonBulkById = useMemo(() => {
+    const m: Record<string, NonBulkStockItem> = {};
+    nonBulkItems.forEach(i => { m[i.id] = i; });
+    return m;
+  }, [nonBulkItems]);
+
+  // Group deliveries (both bulk purchase_orders and BR non-bulk movements) by entry_date
   const dateGroups = useMemo(() => {
-    const map = new Map<string, Delivery[]>();
+    const poMap = new Map<string, Delivery[]>();
+    const nbMap = new Map<string, NonBulkMovement[]>();
+    const allDates = new Set<string>();
     for (const d of allDeliveries) {
-      const arr = map.get(d.entry_date) || [];
+      allDates.add(d.entry_date);
+      const arr = poMap.get(d.entry_date) || [];
       arr.push(d);
-      map.set(d.entry_date, arr);
+      poMap.set(d.entry_date, arr);
     }
-    const groups = Array.from(map.entries()).map(([date, entries]) => {
+    for (const m of nonBulkMovements) {
+      allDates.add(m.entry_date);
+      const arr = nbMap.get(m.entry_date) || [];
+      arr.push(m);
+      nbMap.set(m.entry_date, arr);
+    }
+    const groups = Array.from(allDates).map(date => {
+      const entries = poMap.get(date) || [];
+      const nbEntries = nbMap.get(date) || [];
       const totalBoxes = entries.reduce((sum, i) => {
         const sign = i.movement === 'transfer_out' ? -1 : 1;
         return sum + sign * (i.boxes || 0);
@@ -306,12 +364,20 @@ export default function DeliveriesPage() {
         const sign = i.movement === 'transfer_out' ? -1 : 1;
         return sum + sign * Number(i.quantity || 0);
       }, 0);
-      const receivers = Array.from(new Set(entries.map(i => i.staff_members?.name).filter(Boolean))) as string[];
-      const notes = Array.from(new Set(entries.map(i => i.po_reference).filter(Boolean))) as string[];
+      const receivers = Array.from(new Set([
+        ...entries.map(i => i.staff_members?.name),
+        ...nbEntries.map(i => i.staff_members?.name),
+      ].filter(Boolean))) as string[];
+      const notes = Array.from(new Set([
+        ...entries.map(i => i.po_reference),
+        ...nbEntries.map(i => i.po_reference),
+      ].filter(Boolean))) as string[];
       return {
         date,
         entries,
-        count: entries.length,
+        nbEntries,
+        count: entries.length + nbEntries.length,
+        nbCount: nbEntries.length,
         totalBoxes,
         totalKg: totalGrams / 1000,
         receivers,
@@ -321,7 +387,7 @@ export default function DeliveriesPage() {
     // Sort newest date first
     groups.sort((a, b) => b.date.localeCompare(a.date));
     return groups;
-  }, [allDeliveries]);
+  }, [allDeliveries, nonBulkMovements]);
 
   // Filtered dates based on search
   const filteredDateGroups = useMemo(() => {
@@ -332,14 +398,22 @@ export default function DeliveriesPage() {
       if (g.receivers.some(r => r.toLowerCase().includes(s))) return true;
       if (g.notes.some(n => n.toLowerCase().includes(s))) return true;
       if (g.entries.some(e => (e.items?.name || '').toLowerCase().includes(s))) return true;
+      if (g.nbEntries.some(e => {
+        const nb = nonBulkById[e.nonbulk_item_id];
+        return nb && `${nb.item_name} ${nb.flavour} ${nb.sub_category}`.toLowerCase().includes(s);
+      })) return true;
       return false;
     });
-  }, [dateGroups, dateSearch]);
+  }, [dateGroups, dateSearch, nonBulkById]);
 
   // Deliveries for the currently selected date
   const selectedDateEntries = useMemo(() => {
     return allDeliveries.filter(d => d.entry_date === selectedDate);
   }, [allDeliveries, selectedDate]);
+
+  const selectedDateNonBulk = useMemo(() => {
+    return nonBulkMovements.filter(m => m.entry_date === selectedDate);
+  }, [nonBulkMovements, selectedDate]);
 
   // Drill into a specific date
   const handleOpenDate = (date: string) => {
@@ -347,18 +421,21 @@ export default function DeliveriesPage() {
     setViewMode('date_detail');
     setShowAddForm(false);
     setQty({});
+    setNonBulkQty({});
     setBoxWeights({});
     setSelectedOutTubIds({});
     setSearch('');
   };
 
   const filledIds = Object.keys(qty).filter(id => (qty[id] ?? '').trim() !== '');
+  const filledNonBulkIds = Object.keys(nonBulkQty).filter(id => Number(nonBulkQty[id]) > 0);
+  const totalFilledCount = filledIds.length + filledNonBulkIds.length;
 
-  // Save new items for selectedDate
+  // Save new items (bulk + non-bulk) for selectedDate
   const saveAll = async () => {
     if (!store) return;
     if (!staff) { showToast('Please select who received it', 'error'); return; }
-    if (!filledIds.length) { showToast('Type a number next to at least one item', 'error'); return; }
+    if (!totalFilledCount) { showToast('Type a number next to at least one item', 'error'); return; }
 
     const entryDateToUse = selectedDate;
 
@@ -469,73 +546,118 @@ export default function DeliveriesPage() {
         });
       }
     }
-    if (!prepared.length) { showToast('All numbers are 0 — nothing to save', 'error'); return; }
+    const preparedNonBulk = filledNonBulkIds
+      .map(id => {
+        const nb = nonBulkById[id];
+        const n = Number(nonBulkQty[id]);
+        if (!nb || isNaN(n) || n <= 0) return null;
+        return {
+          store_id: store.id,
+          nonbulk_item_id: id,
+          entry_date: entryDateToUse,
+          movement: move,
+          quantity: n,
+          po_reference: note.trim() || null,
+          staff_member_id: staff,
+        };
+      })
+      .filter(Boolean) as Array<{
+        store_id: string;
+        nonbulk_item_id: string;
+        entry_date: string;
+        movement: Move;
+        quantity: number;
+        po_reference: string | null;
+        staff_member_id: string;
+      }>;
+
+    if (!prepared.length && !preparedNonBulk.length) {
+      showToast('All numbers are 0 — nothing to save', 'error');
+      return;
+    }
 
     setSaving(true);
     try {
       const { data: { user } } = await supabase.auth.getUser();
       if (!user) throw new Error('Session expired. Please log in again.');
 
-      const { data: insertedPOs, error } = await supabase
-        .from('purchase_orders')
-        .insert(prepared.map(p => ({ ...p.po, submitted_by_profile_id: user.id })))
-        .select('id, item_id');
-      if (error) throw error;
+      if (prepared.length > 0) {
+        const { data: insertedPOs, error } = await supabase
+          .from('purchase_orders')
+          .insert(prepared.map(p => ({ ...p.po, submitted_by_profile_id: user.id })))
+          .select('id, item_id');
+        if (error) throw error;
 
-      // Create tracked br_bulk_tubs rows for incoming ice cream bulks
-      const tubInserts: Array<Record<string, unknown>> = [];
-      const outIdsToMark: string[] = [];
-      prepared.forEach((p, idx) => {
-        const poId = insertedPOs?.[idx]?.id ?? null;
-        if (p.newTubs && p.newTubs.length > 0) {
-          for (const t of p.newTubs) {
-            tubInserts.push({
-              store_id: store.id,
-              item_id: p.po.item_id,
-              purchase_order_id: poId,
-              source: p.po.movement === 'transfer_in' ? 'transfer_in' : 'delivery',
-              received_date: entryDateToUse,
-              gross_grams: t.gross_grams,
-              tare_grams: t.tare_grams,
-              net_grams: t.net_grams,
-              standard_grams: FULL_BOX_GRAMS,
-              fill_variance_grams: t.fill_variance_grams,
-              status: 'sealed',
-              received_by_staff_id: staff,
-              submitted_by_profile_id: user.id,
-              notes: note.trim() || null,
-            });
+        // Create tracked br_bulk_tubs rows for incoming ice cream bulks
+        const tubInserts: Array<Record<string, unknown>> = [];
+        const outIdsToMark: string[] = [];
+        prepared.forEach((p, idx) => {
+          const poId = insertedPOs?.[idx]?.id ?? null;
+          if (p.newTubs && p.newTubs.length > 0) {
+            for (const t of p.newTubs) {
+              tubInserts.push({
+                store_id: store.id,
+                item_id: p.po.item_id,
+                purchase_order_id: poId,
+                source: p.po.movement === 'transfer_in' ? 'transfer_in' : 'delivery',
+                received_date: entryDateToUse,
+                gross_grams: t.gross_grams,
+                tare_grams: t.tare_grams,
+                net_grams: t.net_grams,
+                standard_grams: FULL_BOX_GRAMS,
+                fill_variance_grams: t.fill_variance_grams,
+                status: 'sealed',
+                received_by_staff_id: staff,
+                submitted_by_profile_id: user.id,
+                notes: note.trim() || null,
+              });
+            }
           }
-        }
-        if (p.outTubIds && p.outTubIds.length > 0) {
-          outIdsToMark.push(...p.outTubIds);
-        }
-      });
+          if (p.outTubIds && p.outTubIds.length > 0) {
+            outIdsToMark.push(...p.outTubIds);
+          }
+        });
 
-      if (tubInserts.length > 0) {
-        const { error: tubErr } = await supabase.from('br_bulk_tubs').insert(tubInserts);
-        if (tubErr) throw tubErr;
+        if (tubInserts.length > 0) {
+          const { error: tubErr } = await supabase.from('br_bulk_tubs').insert(tubInserts);
+          if (tubErr) throw tubErr;
+        }
+        if (outIdsToMark.length > 0) {
+          const { error: outErr } = await supabase
+            .from('br_bulk_tubs')
+            .update({
+              status: 'transferred_out',
+              transferred_out_date: entryDateToUse,
+              updated_at: new Date().toISOString(),
+            })
+            .in('id', outIdsToMark);
+          if (outErr) throw outErr;
+        }
       }
-      if (outIdsToMark.length > 0) {
-        const { error: outErr } = await supabase
-          .from('br_bulk_tubs')
-          .update({
-            status: 'transferred_out',
-            transferred_out_date: entryDateToUse,
-            updated_at: new Date().toISOString(),
-          })
-          .in('id', outIdsToMark);
-        if (outErr) throw outErr;
+
+      if (preparedNonBulk.length > 0) {
+        const { error: nbErr } = await supabase
+          .from('br_nonbulk_movements')
+          .insert(preparedNonBulk.map(r => ({ ...r, submitted_by_profile_id: user.id })));
+        if (nbErr) throw nbErr;
       }
 
       const boxesCount = prepared.reduce((t, p) => t + (p.po.boxes || 0), 0);
-      showToast(`${prepared.length} item${prepared.length > 1 ? 's' : ''} saved for ${shortDate(entryDateToUse)}${boxesCount ? ` · ${boxesCount} boxes` : ''}`, 'success');
+      const totalSaved = prepared.length + preparedNonBulk.length;
+      const parts: string[] = [];
+      if (boxesCount > 0) parts.push(`${boxesCount} boxes`);
+      if (preparedNonBulk.length > 0) parts.push(`${preparedNonBulk.length} non-bulk`);
+      showToast(
+        `${totalSaved} item${totalSaved > 1 ? 's' : ''} saved for ${shortDate(entryDateToUse)}${parts.length ? ` · ${parts.join(', ')}` : ''}`,
+        'success'
+      );
       setQty({});
+      setNonBulkQty({});
       setBoxWeights({});
       setSelectedOutTubIds({});
       setNote('');
       setShowAddForm(false);
-      await fetchDeliveries(store.id);
+      await fetchDeliveries(store.id, isBRStore(store));
     } catch (err) {
       const m = err instanceof Error ? err.message : 'Could not save. Please try again.';
       showToast(/row-level security/i.test(m) ? 'Permission error or day locked. Ask your manager.' : m, 'error');
@@ -564,6 +686,7 @@ export default function DeliveriesPage() {
 
     setEditItem({
       id: d.id,
+      isNonBulk: false,
       itemId: d.item_id,
       itemName: d.items?.name || 'Item',
       isBox: Boolean(isBoxItem),
@@ -578,6 +701,35 @@ export default function DeliveriesPage() {
       movement: (d.movement as Move) || 'received',
       staff_member_id: d.staff_member_id || d.staff_members?.id || '',
       po_reference: d.po_reference || '',
+    });
+  };
+
+  const startEditNonBulk = (mv: NonBulkMovement) => {
+    if (!canModifyRow(mv.entry_date)) {
+      showToast('Past delivery records can only be edited by an Admin with edit rights or Super Admin.', 'error');
+      return;
+    }
+    const nb = nonBulkById[mv.nonbulk_item_id];
+    const label = nb
+      ? `${nb.item_name}${nb.flavour && nb.flavour.toLowerCase() !== nb.item_name.toLowerCase() ? ` — ${nb.flavour}` : ''}`
+      : 'Non-Bulk Item';
+    setEditItem({
+      id: mv.id,
+      isNonBulk: true,
+      itemId: mv.nonbulk_item_id,
+      itemName: label,
+      isBox: false,
+      isIceCreamBulk: false,
+      fullBoxGrams: 0,
+      uom: nb?.unit || 'pcs',
+      ristaUnit: null,
+      unit: nb?.unit || 'pcs',
+      entry_date: mv.entry_date || today,
+      qty: String(Number(mv.quantity)),
+      tubWeights: [],
+      movement: (mv.movement === 'wastage' ? 'transfer_out' : mv.movement) as Move,
+      staff_member_id: mv.staff_member_id || '',
+      po_reference: mv.po_reference || '',
     });
   };
 
@@ -605,6 +757,24 @@ export default function DeliveriesPage() {
 
     setSavingEdit(true);
     try {
+      if (editItem.isNonBulk) {
+        const { error } = await supabase
+          .from('br_nonbulk_movements')
+          .update({
+            quantity: n,
+            entry_date: editItem.entry_date,
+            movement: editItem.movement,
+            staff_member_id: editItem.staff_member_id || null,
+            po_reference: editItem.po_reference.trim() || null,
+          })
+          .eq('id', editItem.id);
+        if (error) throw error;
+        showToast(`Updated ${editItem.itemName} (${shortDate(editItem.entry_date)})`, 'success');
+        setEditItem(null);
+        await fetchDeliveries(store.id, isBRStore(store));
+        return;
+      }
+
       let quantity = editItem.isBox ? n * editItem.fullBoxGrams : fromDisplay(n, editItem.ristaUnit, editItem.uom);
 
       // If editing an ice cream bulk delivery with per-box gross weights, validate & sync br_bulk_tubs
@@ -684,7 +854,7 @@ export default function DeliveriesPage() {
 
       showToast(`Updated ${editItem.itemName} (${shortDate(editItem.entry_date)})`, 'success');
       setEditItem(null);
-      await fetchDeliveries(store.id);
+      await fetchDeliveries(store.id, isBRStore(store));
     } catch (err) {
       const m = err instanceof Error ? err.message : 'Could not update delivery.';
       showToast(/row-level security/i.test(m) ? 'Permission error or day locked. Ask your manager.' : m, 'error');
@@ -704,7 +874,25 @@ export default function DeliveriesPage() {
       const { error } = await supabase.from('purchase_orders').delete().eq('id', d.id);
       if (error) throw error;
       showToast('Delivery entry removed', 'success');
-      await fetchDeliveries(store.id);
+      await fetchDeliveries(store.id, isBRStore(store));
+    } catch (err) {
+      const m = err instanceof Error ? err.message : 'Could not delete.';
+      showToast(/row-level security/i.test(m) ? 'Permission error or day locked. Ask your manager.' : m, 'error');
+    }
+  };
+
+  const removeNonBulk = async (mv: NonBulkMovement) => {
+    if (!canModifyRow(mv.entry_date)) {
+      showToast('Past delivery records can only be deleted by an Admin with edit rights or Super Admin.', 'error');
+      return;
+    }
+    const nb = nonBulkById[mv.nonbulk_item_id];
+    if (!store || !confirm(`Delete inward entry of ${nb?.item_name || 'this item'} on ${shortDate(mv.entry_date)}?`)) return;
+    try {
+      const { error } = await supabase.from('br_nonbulk_movements').delete().eq('id', mv.id);
+      if (error) throw error;
+      showToast('Non-bulk entry removed', 'success');
+      await fetchDeliveries(store.id, isBRStore(store));
     } catch (err) {
       const m = err instanceof Error ? err.message : 'Could not delete.';
       showToast(/row-level security/i.test(m) ? 'Permission error or day locked. Ask your manager.' : m, 'error');
@@ -714,9 +902,199 @@ export default function DeliveriesPage() {
   if (storeLoading || (loading && store)) return <div className={styles.spinner}></div>;
   if (!store) return <div className={styles.container}>No store is assigned to this login. Please contact your manager.</div>;
 
+  const brStore = isBRStore(store);
   const term = search.trim().toLowerCase();
-  const shown = items.filter(i => !term || i.name.toLowerCase().includes(term));
+  const shown = items.filter(i => {
+    if (brStore) {
+      const isRC = isRollCakeItem(i.name, i.category_name);
+      if (catFilter !== 'All') {
+        if (catFilter === 'Ice Cream Bulk' && isRC) return false;
+        if (catFilter === 'Cakes' && !isRC) return false;
+        if (catFilter !== 'Ice Cream Bulk' && catFilter !== 'Cakes') return false;
+      }
+    }
+    return !term || i.name.toLowerCase().includes(term) || (i.category_name || '').toLowerCase().includes(term);
+  });
+  const shownNonBulk = brStore
+    ? nonBulkItems.filter(nb => {
+        if (catFilter !== 'All' && nb.category_group !== catFilter) return false;
+        if (!term) return true;
+        return (
+          nb.item_name.toLowerCase().includes(term) ||
+          nb.flavour.toLowerCase().includes(term) ||
+          nb.sub_category.toLowerCase().includes(term) ||
+          nb.category_group.toLowerCase().includes(term)
+        );
+      })
+    : [];
   const anyBox = items.some(isBox);
+
+  const renderCategoryPills = () => {
+    if (!brStore || nonBulkItems.length === 0) return null;
+    const countEnteredForCat = (cat: string) => {
+      if (cat === 'All') return totalFilledCount;
+      let c = 0;
+      if (cat === 'Ice Cream Bulk' || cat === 'Cakes') {
+        for (const id of filledIds) {
+          const it = items.find(x => x.id === id);
+          if (!it) continue;
+          const isRC = isRollCakeItem(it.name, it.category_name);
+          if (cat === 'Ice Cream Bulk' && !isRC) c++;
+          if (cat === 'Cakes' && isRC) c++;
+        }
+      }
+      for (const id of filledNonBulkIds) {
+        const nb = nonBulkById[id];
+        if (nb && nb.category_group === cat) c++;
+      }
+      return c;
+    };
+    return (
+      <div style={{ display: 'flex', gap: '0.45rem', flexWrap: 'wrap', marginBottom: '0.85rem' }}>
+        {BR_INWARD_CATS.map(cat => {
+          const active = catFilter === cat;
+          const entered = countEnteredForCat(cat);
+          const meta = STOCK_CATEGORY_META[cat];
+          return (
+            <button
+              key={cat}
+              type="button"
+              onClick={() => setCatFilter(cat)}
+              style={{
+                padding: '0.35rem 0.72rem',
+                borderRadius: '999px',
+                fontSize: '0.8rem',
+                fontWeight: 600,
+                cursor: 'pointer',
+                border: active ? '1px solid var(--accent-primary)' : '1px solid var(--border-color)',
+                background: active ? 'var(--accent-primary)' : 'var(--bg-secondary)',
+                color: active ? '#fff' : 'var(--text-primary)',
+                display: 'inline-flex',
+                alignItems: 'center',
+                gap: '0.35rem',
+              }}
+            >
+              {meta ? <span>{meta.icon}</span> : null}
+              <span>{cat}</span>
+              {entered > 0 && (
+                <span style={{
+                  fontSize: '0.7rem',
+                  padding: '0.05rem 0.4rem',
+                  borderRadius: '999px',
+                  background: active ? 'rgba(255,255,255,0.25)' : 'rgba(16,185,129,0.2)',
+                  color: active ? '#fff' : '#6ee7b7',
+                }}>
+                  {entered}
+                </span>
+              )}
+            </button>
+          );
+        })}
+      </div>
+    );
+  };
+
+  const renderNonBulkEntryRow = (nb: NonBulkStockItem) => {
+    const v = nonBulkQty[nb.id] ?? '';
+    const unitHint = nb.pack_size > 1 ? `${nb.unit} (1 pack = ${nb.pack_size}${nb.unit})` : nb.unit;
+    const displayName =
+      nb.flavour && nb.flavour.toLowerCase() !== nb.item_name.toLowerCase()
+        ? `${nb.item_name} — ${nb.flavour}`
+        : nb.item_name;
+    const meta = STOCK_CATEGORY_META[nb.category_group];
+    return (
+      <div key={`nb-${nb.id}`} className={styles.itemRow} style={{ flexDirection: 'column', alignItems: 'stretch', gap: '0.35rem' }}>
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '0.75rem', flexWrap: 'wrap' }}>
+          <div className={styles.itemInfo}>
+            <span className={styles.itemName}>
+              {meta ? `${meta.icon} ` : ''}{displayName}
+            </span>
+            <span className={styles.badge}>{nb.sub_category} · {unitHint}</span>
+          </div>
+          <input
+            type="number"
+            inputMode="decimal"
+            min="0"
+            step="any"
+            className={styles.input}
+            style={{ maxWidth: 110 }}
+            value={v}
+            placeholder={`0 ${nb.unit}`}
+            aria-label={`${displayName} quantity received`}
+            onChange={e => setNonBulkQty(prev => ({ ...prev, [nb.id]: e.target.value }))}
+            onWheel={e => e.currentTarget.blur()}
+          />
+        </div>
+      </div>
+    );
+  };
+
+  const renderNonBulkTableRows = (entries: NonBulkMovement[], showActionsCol: boolean) =>
+    entries.map(mv => {
+      const nb = nonBulkById[mv.nonbulk_item_id];
+      const label = nb
+        ? `${nb.item_name}${nb.flavour && nb.flavour.toLowerCase() !== nb.item_name.toLowerCase() ? ` — ${nb.flavour}` : ''}`
+        : 'Non-Bulk Item';
+      const isOut = mv.movement === 'transfer_out' || mv.movement === 'wastage';
+      const canDel = canModifyRow(mv.entry_date);
+      return (
+        <tr key={`nb-mv-${mv.id}`}>
+          <td>{formatTime(mv.created_at)}</td>
+          <td style={{ fontWeight: 600 }}>
+            <div>{label}</div>
+            {nb && (
+              <span style={{ fontSize: '0.73rem', color: 'var(--text-secondary)', fontWeight: 500 }}>
+                {STOCK_CATEGORY_META[nb.category_group]?.icon || '📦'} {nb.category_group} · {nb.sub_category}
+              </span>
+            )}
+          </td>
+          <td>
+            <span
+              className={styles.badge}
+              style={{
+                background: isOut ? 'rgba(255,23,68,0.15)' : 'rgba(0,200,83,0.12)',
+                color: isOut ? 'var(--danger)' : 'var(--success)',
+              }}
+            >
+              {mv.movement === 'transfer_out'
+                ? 'Transfer out'
+                : mv.movement === 'transfer_in'
+                  ? 'Transfer in'
+                  : mv.movement === 'wastage'
+                    ? 'Wastage'
+                    : 'Received'}
+            </span>
+          </td>
+          <td style={{ fontWeight: 600 }}>
+            {Number(mv.quantity).toLocaleString('en-IN')} {nb?.unit || 'pcs'}
+          </td>
+          <td>{mv.staff_members?.name || '—'}</td>
+          <td style={{ color: mv.po_reference ? 'inherit' : 'var(--text-secondary)' }}>{mv.po_reference || '—'}</td>
+          {showActionsCol && (
+            <td style={{ textAlign: 'right', whiteSpace: 'nowrap' }}>
+              {canEdit && (
+                <button
+                  onClick={() => startEditNonBulk(mv)}
+                  style={{ background: 'transparent', border: 'none', color: 'var(--accent-primary)', cursor: 'pointer', marginRight: '0.85rem', fontWeight: 600 }}
+                >
+                  Edit
+                </button>
+              )}
+              {canDel ? (
+                <button
+                  onClick={() => removeNonBulk(mv)}
+                  style={{ background: 'transparent', border: 'none', color: 'var(--danger)', cursor: 'pointer', fontWeight: 600 }}
+                >
+                  Delete
+                </button>
+              ) : (
+                !canEdit && <span style={{ fontSize: '0.78rem', color: 'var(--text-secondary)' }}>Locked</span>
+              )}
+            </td>
+          )}
+        </tr>
+      );
+    });
 
   const renderItemEntryRow = (i: Item) => {
     const v = qty[i.id] ?? '';
@@ -1053,6 +1431,11 @@ export default function DeliveriesPage() {
                             🍨 {group.totalBoxes} packed box{Math.abs(group.totalBoxes) === 1 ? '' : 'es'} ({group.totalKg.toFixed(2)} kg)
                           </span>
                         )}
+                        {group.nbCount > 0 && (
+                          <span style={{ fontWeight: 600, color: '#6ee7b7' }}>
+                            🍡 {group.nbCount} non-bulk item{group.nbCount === 1 ? '' : 's'}
+                          </span>
+                        )}
                         {group.receivers.length > 0 && (
                           <span>👤 Received by {group.receivers.join(', ')}</span>
                         )}
@@ -1147,7 +1530,7 @@ export default function DeliveriesPage() {
               <div style={{ display: 'flex', gap: '1.5rem', alignItems: 'center', flexWrap: 'wrap' }}>
                 <div>
                   <div style={{ fontSize: '0.75rem', color: 'var(--text-secondary)', textTransform: 'uppercase' }}>Items Received</div>
-                  <div style={{ fontSize: '1.25rem', fontWeight: 700 }}>{selectedDateEntries.length}</div>
+                  <div style={{ fontSize: '1.25rem', fontWeight: 700 }}>{selectedDateEntries.length + selectedDateNonBulk.length}</div>
                 </div>
                 {selectedDateEntries.some(d => (d.boxes || 0) > 0) && (
                   <div>
@@ -1207,10 +1590,12 @@ export default function DeliveriesPage() {
                 />
               </div>
 
+              {renderCategoryPills()}
+
               <input
                 className={styles.input}
                 style={{ width: '100%', marginBottom: '1rem' }}
-                placeholder="Search flavour / item to enter…"
+                placeholder={brStore ? 'Search any bulk flavour, stick, cake, 700ml/450ml tub, brownie, syrup…' : 'Search flavour / item to enter…'}
                 value={search}
                 onChange={e => setSearch(e.target.value)}
               />
@@ -1218,13 +1603,14 @@ export default function DeliveriesPage() {
               <div className={styles.formContainer}>
                 <div className={styles.itemGrid}>
                   {shown.map(i => renderItemEntryRow(i))}
+                  {shownNonBulk.map(nb => renderNonBulkEntryRow(nb))}
                 </div>
               </div>
 
               <div className={styles.submitArea} style={{ marginTop: '1.25rem' }}>
-                <p className={styles.statusText}>{filledIds.length} item{filledIds.length === 1 ? '' : 's'} entered for {shortDate(selectedDate)}</p>
-                <button className={styles.button} onClick={saveAll} disabled={saving || !filledIds.length}>
-                  {saving ? 'Saving…' : `Save ${filledIds.length || ''} item${filledIds.length === 1 ? '' : 's'} for ${shortDate(selectedDate)}`}
+                <p className={styles.statusText}>{totalFilledCount} item{totalFilledCount === 1 ? '' : 's'} entered for {shortDate(selectedDate)}</p>
+                <button className={styles.button} onClick={saveAll} disabled={saving || !totalFilledCount}>
+                  {saving ? 'Saving…' : `Save ${totalFilledCount || ''} item${totalFilledCount === 1 ? '' : 's'} for ${shortDate(selectedDate)}`}
                 </button>
               </div>
             </div>
@@ -1233,10 +1619,10 @@ export default function DeliveriesPage() {
           {/* Table of all items received on this day */}
           <div className={styles.card} style={{ padding: '1.5rem' }}>
             <h3 style={{ margin: '0 0 1rem 0', fontSize: '1.2rem' }}>
-              Stock Received on this Day ({selectedDateEntries.length} entries)
+              Stock Received on this Day ({selectedDateEntries.length + selectedDateNonBulk.length} entries)
             </h3>
 
-            {selectedDateEntries.length === 0 ? (
+            {selectedDateEntries.length === 0 && selectedDateNonBulk.length === 0 ? (
               <div style={{ padding: '2rem', textAlign: 'center', color: 'var(--text-secondary)' }}>
                 <p style={{ margin: 0 }}>No stock was recorded for this day yet.</p>
                 {canEdit && (
@@ -1269,7 +1655,7 @@ export default function DeliveriesPage() {
                       <th>Quantity Received</th>
                       <th>Received By</th>
                       <th>Challan / Note</th>
-                      {(canEdit || selectedDateEntries.some(d => canModifyRow(d.entry_date))) && <th style={{ textAlign: 'right' }}>Actions</th>}
+                      {(canEdit || selectedDateEntries.some(d => canModifyRow(d.entry_date)) || selectedDateNonBulk.some(m => canModifyRow(m.entry_date))) && <th style={{ textAlign: 'right' }}>Actions</th>}
                     </tr>
                   </thead>
                   <tbody>
@@ -1306,7 +1692,7 @@ export default function DeliveriesPage() {
                           </td>
                           <td>{d.staff_members?.name || '—'}</td>
                           <td style={{ color: d.po_reference ? 'inherit' : 'var(--text-secondary)' }}>{d.po_reference || '—'}</td>
-                          {(canEdit || selectedDateEntries.some(x => canModifyRow(x.entry_date))) && (
+                          {(canEdit || selectedDateEntries.some(x => canModifyRow(x.entry_date)) || selectedDateNonBulk.some(m => canModifyRow(m.entry_date))) && (
                             <td style={{ textAlign: 'right', whiteSpace: 'nowrap' }}>
                               {canMod ? (
                                 <>
@@ -1331,6 +1717,10 @@ export default function DeliveriesPage() {
                         </tr>
                       );
                     })}
+                    {renderNonBulkTableRows(
+                      selectedDateNonBulk,
+                      canEdit || selectedDateEntries.some(x => canModifyRow(x.entry_date)) || selectedDateNonBulk.some(m => canModifyRow(m.entry_date))
+                    )}
                   </tbody>
                 </table>
               </div>
@@ -1365,27 +1755,30 @@ export default function DeliveriesPage() {
             />
           </div>
 
+          {renderCategoryPills()}
+
           <input
             className={styles.input}
             style={{ width: '100%', marginBottom: '1rem' }}
-            placeholder="Search flavour / item to enter…"
+            placeholder={brStore ? 'Search any bulk flavour, stick, cake, 700ml/450ml tub, brownie, syrup…' : 'Search flavour / item to enter…'}
             value={search}
             onChange={e => setSearch(e.target.value)}
           />
 
-          {items.length === 0 && <p className={styles.statusText}>No items set up yet — ask your manager.</p>}
+          {items.length === 0 && nonBulkItems.length === 0 && <p className={styles.statusText}>No items set up yet — ask your manager.</p>}
 
           <div className={styles.formContainer}>
             <div className={styles.itemGrid}>
               {shown.map(i => renderItemEntryRow(i))}
+              {shownNonBulk.map(nb => renderNonBulkEntryRow(nb))}
             </div>
           </div>
 
-          {items.length > 0 && (
+          {(items.length > 0 || nonBulkItems.length > 0) && (
             <div className={styles.submitArea} style={{ marginTop: '1.25rem' }}>
-              <p className={styles.statusText}>{filledIds.length} item{filledIds.length === 1 ? '' : 's'} entered for {shortDate(today)}</p>
-              <button className={styles.button} onClick={saveAll} disabled={saving || !filledIds.length}>
-                {saving ? 'Saving…' : `Save ${filledIds.length || ''} item${filledIds.length === 1 ? '' : 's'} for ${shortDate(today)}`}
+              <p className={styles.statusText}>{totalFilledCount} item{totalFilledCount === 1 ? '' : 's'} entered for {shortDate(today)}</p>
+              <button className={styles.button} onClick={saveAll} disabled={saving || !totalFilledCount}>
+                {saving ? 'Saving…' : `Save ${totalFilledCount || ''} item${totalFilledCount === 1 ? '' : 's'} for ${shortDate(today)}`}
               </button>
             </div>
           )}
@@ -1393,10 +1786,10 @@ export default function DeliveriesPage() {
           {/* Today's Entries Table */}
           <div className={styles.tableContainer} style={{ marginTop: '2.5rem' }}>
             <h2 className={styles.title} style={{ fontSize: '1.25rem', marginBottom: '1rem' }}>
-              Received Today ({selectedDateEntries.length})
+              Received Today ({selectedDateEntries.length + selectedDateNonBulk.length})
             </h2>
 
-            {selectedDateEntries.length === 0 ? (
+            {selectedDateEntries.length === 0 && selectedDateNonBulk.length === 0 ? (
               <p className={styles.statusText}>Nothing received today yet.</p>
             ) : (
               <div style={{ overflowX: 'auto' }}>
@@ -1409,7 +1802,7 @@ export default function DeliveriesPage() {
                       <th>Quantity</th>
                       <th>By</th>
                       <th>Challan / Note</th>
-                      {(canEdit || selectedDateEntries.some(d => canModifyRow(d.entry_date))) && <th style={{ textAlign: 'right' }}>Actions</th>}
+                      {(canEdit || selectedDateEntries.some(d => canModifyRow(d.entry_date)) || selectedDateNonBulk.some(m => canModifyRow(m.entry_date))) && <th style={{ textAlign: 'right' }}>Actions</th>}
                     </tr>
                   </thead>
                   <tbody>
@@ -1446,7 +1839,7 @@ export default function DeliveriesPage() {
                           </td>
                           <td>{d.staff_members?.name || '—'}</td>
                           <td style={{ color: d.po_reference ? 'inherit' : 'var(--text-secondary)' }}>{d.po_reference || '—'}</td>
-                          {(canEdit || selectedDateEntries.some(x => canModifyRow(x.entry_date))) && (
+                          {(canEdit || selectedDateEntries.some(x => canModifyRow(x.entry_date)) || selectedDateNonBulk.some(m => canModifyRow(m.entry_date))) && (
                             <td style={{ textAlign: 'right', whiteSpace: 'nowrap' }}>
                               {canMod && (
                                 <>
@@ -1469,6 +1862,10 @@ export default function DeliveriesPage() {
                         </tr>
                       );
                     })}
+                    {renderNonBulkTableRows(
+                      selectedDateNonBulk,
+                      canEdit || selectedDateEntries.some(x => canModifyRow(x.entry_date)) || selectedDateNonBulk.some(m => canModifyRow(m.entry_date))
+                    )}
                   </tbody>
                 </table>
               </div>
@@ -1663,15 +2060,6 @@ export default function DeliveriesPage() {
             </div>
           </div>
         </div>
-      )}
-
-      {isBRStore(store) && store && (
-        <BRNonBulkInward
-          supabase={supabase}
-          storeId={store.id}
-          staffList={staffList}
-          canManageAllDates={canEdit}
-        />
       )}
 
       {toast && <div className={`${styles.toast} ${styles[toast.type]}`}>{toast.message}</div>}

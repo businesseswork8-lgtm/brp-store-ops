@@ -12,6 +12,16 @@ import {
 import { BR_BRAND_ID, isRollCakeItem } from '@/lib/br';
 import { matchWaffleRecipe } from '@/lib/stock/waffle-recipes';
 import {
+  NonBulkLiveRow,
+  NonBulkMovement,
+  NonBulkStockItem,
+  RistaSaleRow,
+  STOCK_CATEGORY_META,
+  computeLiveNonBulkStock,
+  computeNonBulkValue,
+  matchRistaLineToNonBulk,
+} from '@/lib/stock/br-nonbulk';
+import {
   BulkTub,
   computeSealedGrams,
   EMPTY_BOX_GRAMS,
@@ -140,6 +150,15 @@ export default function LiveStoreAuditPage() {
   const [alsoSaveClosing, setAlsoSaveClosing] = useState(true);
   const [auditSaveMsg, setAuditSaveMsg] = useState<{ text: string; type: 'success' | 'error' } | null>(null);
 
+  // BR Non-Bulk Stock Audit state (Prepack, Cakes, Sticks & Bars, Bakery & Waffles, Syrups & Spreads)
+  const [brNonBulkBase, setBrNonBulkBase] = useState<NonBulkStockItem[]>([]);
+  const [brNonBulkRows, setBrNonBulkRows] = useState<NonBulkLiveRow[]>([]);
+  const [brNonBulkActual, setBrNonBulkActual] = useState<Record<string, string>>({});
+  const [brNonBulkCat, setBrNonBulkCat] = useState<string>('All');
+  const [brNonBulkSearch, setBrNonBulkSearch] = useState('');
+  const [savingNonBulkAudit, setSavingNonBulkAudit] = useState(false);
+  const [nonBulkSaveMsg, setNonBulkSaveMsg] = useState<{ text: string; type: 'success' | 'error' } | null>(null);
+
   // Customer Replacement / Unbilled Comp log
   const [replacements, setReplacements] = useState<ReplacementEntry[]>([]);
   const [repReturned, setRepReturned] = useState('');
@@ -167,7 +186,7 @@ export default function LiveStoreAuditPage() {
       }
       const { data: prof } = await supabase
         .from('profiles')
-        .select('role, can_edit, store_id')
+        .select('role, can_edit, store_access')
         .eq('id', user.id)
         .maybeSingle();
 
@@ -181,8 +200,8 @@ export default function LiveStoreAuditPage() {
         .select('id, name, brand_id, rista_branch_name, brands(name)')
         .eq('is_active', true)
         .order('name');
-      if (prof?.role === 'admin' && prof?.store_id) {
-        query = query.eq('id', prof.store_id);
+      if (prof?.role === 'admin' && Array.isArray(prof.store_access) && prof.store_access.length > 0) {
+        query = query.in('id', prof.store_access);
       }
       const { data } = await query;
       const list: StoreOption[] = (data || []).map((s: Record<string, unknown>) => ({
@@ -277,7 +296,7 @@ export default function LiveStoreAuditPage() {
       });
 
       if (isBR) {
-        // Baskin Robbins live audit: load flavours, br_flavour_counts, purchase_orders, daily_wastage_log, br_bulk_tubs, & existing sales
+        // Baskin Robbins live audit: load flavours, br_flavour_counts, purchase_orders, daily_wastage_log, br_bulk_tubs, existing sales, AND non-bulk stock/movements
         const [
           { data: flvItems },
           { data: brCounts },
@@ -285,6 +304,8 @@ export default function LiveStoreAuditPage() {
           { data: brWastage },
           { data: brTubs },
           { data: brSales },
+          { data: nbStockRows },
+          { data: nbMovRows },
         ] = await Promise.all([
           supabase
             .from('items')
@@ -317,6 +338,19 @@ export default function LiveStoreAuditPage() {
             .order('received_date', { ascending: true })
             .order('created_at', { ascending: true }),
           supabase.rpc('br_sales_lines', { p_store_id: selectedStore.id, p_from: auditDate, p_to: auditDate }),
+          supabase
+            .from('br_nonbulk_stock')
+            .select('*')
+            .eq('store_id', selectedStore.id)
+            .order('sort_order', { ascending: true })
+            .order('item_name', { ascending: true }),
+          supabase
+            .from('br_nonbulk_movements')
+            .select('id, store_id, nonbulk_item_id, entry_date, movement, quantity, po_reference, staff_member_id, created_at')
+            .eq('store_id', selectedStore.id)
+            .lte('entry_date', auditDate)
+            .order('entry_date', { ascending: true })
+            .limit(5000),
         ]);
 
         // Baseline: prefer today's opening, fallback to yesterday's closing
@@ -403,7 +437,51 @@ export default function LiveStoreAuditPage() {
         setStockRows(rows);
         if (rows.length > 0 && !repGivenId) setRepGivenId(rows[0].itemId);
         setUnmappedSkus([]);
+
+        // Compute live expected non-bulk stock up to auditDate
+        const normalizedNB: NonBulkStockItem[] = ((nbStockRows || []) as unknown as NonBulkStockItem[]).map(r => ({
+          ...r,
+          pack_size: Number(r.pack_size) || 1,
+          quantity: Number(r.quantity) || 0,
+          baseline_date: r.baseline_date || '2026-12-06',
+          tjuk_price: Number(r.tjuk_price) || 0,
+        }));
+        let nbSalesRows: RistaSaleRow[] = [];
+        if (normalizedNB.length > 0) {
+          const minBaseDate = normalizedNB.reduce(
+            (min, r) => (r.baseline_date < min ? r.baseline_date : min),
+            normalizedNB[0].baseline_date
+          );
+          const { data: salesSinceBase } = await supabase
+            .from('daily_sales_items')
+            .select('item_name, variant, category, quantity_sold, daily_sales_summary!inner(store_id, entry_date)')
+            .eq('daily_sales_summary.store_id', selectedStore.id)
+            .gt('daily_sales_summary.entry_date', minBaseDate)
+            .lte('daily_sales_summary.entry_date', auditDate)
+            .limit(10000);
+          // eslint-disable-next-line @typescript-eslint/no-explicit-any
+          nbSalesRows = ((salesSinceBase || []) as any[]).map(row => ({
+            entry_date: row.daily_sales_summary?.entry_date || '',
+            item_name: row.item_name || '',
+            variant: row.variant || '',
+            category: row.category || '',
+            quantity_sold: Number(row.quantity_sold) || 0,
+          }));
+        }
+        setBrNonBulkBase(normalizedNB);
+        setBrNonBulkRows(
+          computeLiveNonBulkStock({
+            items: normalizedNB,
+            movements: (nbMovRows || []) as unknown as NonBulkMovement[],
+            salesRows: nbSalesRows,
+          })
+        );
+        setBrNonBulkActual({});
+        setNonBulkSaveMsg(null);
       } else {
+        setBrNonBulkBase([]);
+        setBrNonBulkRows([]);
+        setBrNonBulkActual({});
         const [{ data: items }, { data: counts }, { data: deliveries }, { data: wastage }] = await Promise.all([
           supabase
             .from('items')
@@ -550,6 +628,20 @@ export default function LiveStoreAuditPage() {
         );
         if (match) {
           consumptionByItem[match.itemId] = (consumptionByItem[match.itemId] || 0) + sold.quantity_sold;
+        } else if (
+          brNonBulkBase.length > 0 &&
+          matchRistaLineToNonBulk(
+            {
+              entry_date: auditDate,
+              item_name: sold.item_name,
+              variant: sold.variant,
+              category: sold.category,
+              quantity_sold: sold.quantity_sold,
+            },
+            brNonBulkBase
+          ).length > 0
+        ) {
+          // Handled by liveNonBulkAuditRows
         } else if (sold.quantity_sold > 0) {
           unmapped.push({ name: sold.item_name, qty: sold.quantity_sold });
         }
@@ -706,6 +798,113 @@ export default function LiveStoreAuditPage() {
     }
   };
 
+  // Compute live non-bulk rows adjusted for any mid-day uploaded Rista Sales By Items CSV
+  const liveNonBulkAuditRows = useMemo(() => {
+    const midDaySoldByItem: Record<string, number> = {};
+    if (uploadedItems && brNonBulkBase.length > 0) {
+      for (const sold of uploadedItems.items) {
+        const matches = matchRistaLineToNonBulk(
+          {
+            entry_date: auditDate,
+            item_name: sold.item_name,
+            variant: sold.variant,
+            category: sold.category,
+            quantity_sold: sold.quantity_sold,
+          },
+          brNonBulkBase
+        );
+        for (const m of matches) {
+          midDaySoldByItem[m.itemId] = (midDaySoldByItem[m.itemId] || 0) + m.deductQty;
+        }
+      }
+    }
+    return brNonBulkRows.map(r => {
+      const midDay = midDaySoldByItem[r.id] || 0;
+      const expected = Math.max(0, Math.round((r.live_qty - midDay) * 100) / 100);
+      const rawAct = brNonBulkActual[r.id];
+      const hasAct = rawAct !== undefined && rawAct.trim() !== '' && !isNaN(Number(rawAct));
+      const actualNum = hasAct ? Number(rawAct) : null;
+      const qtyForVal = actualNum !== null ? actualNum : expected;
+      const stockVal = computeNonBulkValue(qtyForVal, r.pack_size, r.tjuk_price, r.include_in_value);
+      return {
+        ...r,
+        midDaySold: midDay,
+        expectedNow: expected,
+        actualNum,
+        variance: actualNum !== null ? Math.round((actualNum - expected) * 100) / 100 : null,
+        stockVal,
+      };
+    });
+  }, [brNonBulkRows, brNonBulkBase, uploadedItems, auditDate, brNonBulkActual]);
+
+  const filteredNonBulkAudit = useMemo(() => {
+    const q = brNonBulkSearch.trim().toLowerCase();
+    return liveNonBulkAuditRows.filter(r => {
+      if (brNonBulkCat !== 'All' && r.category_group !== brNonBulkCat) return false;
+      if (!q) return true;
+      return (
+        r.item_name.toLowerCase().includes(q) ||
+        r.flavour.toLowerCase().includes(q) ||
+        r.sub_category.toLowerCase().includes(q) ||
+        r.category_group.toLowerCase().includes(q)
+      );
+    });
+  }, [liveNonBulkAuditRows, brNonBulkCat, brNonBulkSearch]);
+
+  const totalNonBulkStockValue = useMemo(
+    () => liveNonBulkAuditRows.reduce((s, r) => s + r.stockVal, 0),
+    [liveNonBulkAuditRows]
+  );
+
+  const nonBulkEnteredCount = useMemo(
+    () => Object.values(brNonBulkActual).filter(v => v.trim() !== '' && !isNaN(Number(v)) && Number(v) >= 0).length,
+    [brNonBulkActual]
+  );
+
+  // Save audited physical counts for BR non-bulk items into br_nonbulk_stock
+  const saveBRNonBulkAudit = async () => {
+    if (!selectedStore || selectedStore.brand_id !== BR_BRAND_ID) return;
+    const entries = Object.entries(brNonBulkActual)
+      .filter(([, v]) => v.trim() !== '' && !isNaN(Number(v)) && Number(v) >= 0)
+      .map(([id, v]) => ({ id, qty: Number(v) }));
+
+    if (entries.length === 0) {
+      setNonBulkSaveMsg({ text: 'Enter physical count for at least one non-bulk product before saving.', type: 'error' });
+      return;
+    }
+
+    setSavingNonBulkAudit(true);
+    setNonBulkSaveMsg(null);
+    try {
+      const nowIso = new Date().toISOString();
+      await Promise.all(
+        entries.map(async e => {
+          const { error } = await supabase
+            .from('br_nonbulk_stock')
+            .update({
+              quantity: e.qty,
+              baseline_date: auditDate,
+              updated_at: nowIso,
+            })
+            .eq('id', e.id);
+          if (error) throw error;
+        })
+      );
+      setNonBulkSaveMsg({
+        text: `Saved ${entries.length} audited non-bulk count${entries.length === 1 ? '' : 's'} as ${auditDate} baseline. Live Store Inventory & Stock Value updated!`,
+        type: 'success',
+      });
+      await loadStoreBaseline();
+    } catch (err) {
+      setNonBulkSaveMsg({
+        text: err instanceof Error ? err.message : 'Could not save non-bulk audit counts.',
+        type: 'error',
+      });
+    } finally {
+      setSavingNonBulkAudit(false);
+    }
+  };
+
   // Cash calculations
   const activePosCash = uploadedSummary?.summary.cash_amount ?? cashBase.existingPosCash ?? null;
   const activeNetSales = uploadedSummary?.summary.net_sales ?? cashBase.existingNetSales ?? null;
@@ -735,12 +934,22 @@ export default function LiveStoreAuditPage() {
       .filter(r => r.actualQty !== '' && r.expectedQty !== null && Number(r.actualQty) !== r.expectedQty)
       .map(r => `- ${r.name}: Exp ${r.expectedQty}, Act ${r.actualQty} (Diff: ${Number(r.actualQty) - (r.expectedQty || 0)})`);
 
+    const nbVariances = liveNonBulkAuditRows
+      .filter(r => r.variance !== null && r.variance !== 0)
+      .map(r => {
+        const label = r.flavour && r.flavour.toLowerCase() !== r.item_name.toLowerCase() ? `${r.item_name} (${r.flavour})` : r.item_name;
+        return `- ${label}: Exp ${r.expectedNow} ${r.unit}, Act ${r.actualNum} ${r.unit} (Diff: ${r.variance! > 0 ? '+' : ''}${r.variance})`;
+      });
+
     const text = [
       `LIVE STORE AUDIT — ${selectedStore?.name || ''} (${auditDate})`,
       `Cash: Exp ${expectedCash !== null ? inr(expectedCash) : 'N/A'} | Act ${actualCash !== null ? inr(actualCash) : 'N/A'} | Var ${cashVariance !== null ? inr(cashVariance) : 'N/A'}`,
       `Compliance: DateTags=${checks.dateTagsOk ? 'OK' : 'ISSUE'}, Expiry=${checks.noExpiredItems ? 'OK' : 'ISSUE'}, Freezer=${checks.freezerTempOk ? 'OK' : 'ISSUE'}, FIFO=${checks.fifoFollowed ? 'OK' : 'ISSUE'}`,
       replacements.length > 0 ? `Replacements: ${replacements.map(r => `${r.returnedItem} -> ${r.givenQty}x ${r.givenItemName}`).join('; ')}` : '',
       variances.length > 0 ? `Stock Variances:\n${variances.join('\n')}` : 'Stock Variances: None logged',
+      selectedStore?.brand_id === BR_BRAND_ID && liveNonBulkAuditRows.length > 0
+        ? `Non-Bulk Stock Value (TJUK): ${inr(totalNonBulkStockValue)}${nbVariances.length > 0 ? `\nNon-Bulk Variances:\n${nbVariances.join('\n')}` : ''}`
+        : '',
       auditRemarks ? `Remarks: ${auditRemarks}` : '',
     ]
       .filter(Boolean)
@@ -1273,6 +1482,168 @@ export default function LiveStoreAuditPage() {
           )}
         </div>
       </div>
+
+      {/* BR Non-Bulk Products Audit Section (Prepack, Cakes, Sticks & Bars, Bakery & Waffles, Syrups & Spreads) */}
+      {selectedStore?.brand_id === BR_BRAND_ID && liveNonBulkAuditRows.length > 0 && (
+        <div style={{ border: '1px solid #e5e7eb', borderRadius: '12px', padding: '20px', background: '#fff', marginBottom: '20px' }}>
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '10px', marginBottom: '12px' }}>
+            <div>
+              <h2 style={{ fontSize: '18px', fontWeight: 600, margin: 0 }}>
+                🍡 Non-Bulk Products Audit (Prepack, Cakes, Sticks &amp; Bars, Bakery &amp; Syrups)
+              </h2>
+              <div style={{ fontSize: '12px', color: '#6b7280', marginTop: '2px' }}>
+                Expected = Last Audited Baseline + Stock Inward − Outward − POS Sales{uploadedItems ? ' − Uploaded Mid-Day Sales' : ''}. Saving updates Live Store Inventory &amp; Stock Value.
+              </div>
+            </div>
+            <div style={{ display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap' }}>
+              <div style={{ padding: '6px 12px', borderRadius: '8px', background: '#f0fdf4', border: '1px solid #bbf7d0', fontSize: '13px', fontWeight: 700, color: '#166534' }}>
+                Non-Bulk Value: {inr(totalNonBulkStockValue)}
+              </div>
+              <button
+                type="button"
+                onClick={saveBRNonBulkAudit}
+                disabled={savingNonBulkAudit || nonBulkEnteredCount === 0}
+                style={{
+                  padding: '7px 14px',
+                  borderRadius: '8px',
+                  border: 'none',
+                  background: nonBulkEnteredCount > 0 ? '#059669' : '#9ca3af',
+                  color: '#fff',
+                  fontWeight: 600,
+                  fontSize: '13px',
+                  cursor: nonBulkEnteredCount > 0 ? 'pointer' : 'not-allowed',
+                }}
+              >
+                {savingNonBulkAudit ? 'Saving…' : `💾 Save Audited Counts (${nonBulkEnteredCount})`}
+              </button>
+            </div>
+          </div>
+
+          {nonBulkSaveMsg && (
+            <div style={{
+              padding: '10px 12px',
+              borderRadius: '8px',
+              marginBottom: '12px',
+              fontSize: '13px',
+              fontWeight: 500,
+              background: nonBulkSaveMsg.type === 'success' ? '#dcfce7' : '#fee2e2',
+              color: nonBulkSaveMsg.type === 'success' ? '#166534' : '#991b1b',
+              border: `1px solid ${nonBulkSaveMsg.type === 'success' ? '#86efac' : '#fca5a5'}`,
+            }}>
+              {nonBulkSaveMsg.text}
+            </div>
+          )}
+
+          <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap', alignItems: 'center', marginBottom: '12px' }}>
+            {(['All', 'Prepack', 'Cakes', 'Sticks & Bars', 'Bakery & Waffles', 'Syrups & Spreads'] as const).map(cat => {
+              const active = brNonBulkCat === cat;
+              const meta = STOCK_CATEGORY_META[cat];
+              return (
+                <button
+                  key={cat}
+                  type="button"
+                  onClick={() => setBrNonBulkCat(cat)}
+                  style={{
+                    padding: '4px 11px',
+                    borderRadius: '999px',
+                    fontSize: '12px',
+                    fontWeight: 600,
+                    cursor: 'pointer',
+                    border: active ? '1px solid #2563eb' : '1px solid #d1d5db',
+                    background: active ? '#2563eb' : '#f9fafb',
+                    color: active ? '#fff' : '#374151',
+                  }}
+                >
+                  {meta ? `${meta.icon} ` : ''}{cat}
+                </button>
+              );
+            })}
+            <input
+              type="text"
+              placeholder="Search stick, cake, 700ml, brownie..."
+              value={brNonBulkSearch}
+              onChange={e => setBrNonBulkSearch(e.target.value)}
+              style={{ marginLeft: 'auto', padding: '5px 10px', borderRadius: '8px', border: '1px solid #d1d5db', fontSize: '13px', minWidth: '200px' }}
+            />
+          </div>
+
+          <div style={{ overflowX: 'auto' }}>
+            <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '13px' }}>
+              <thead>
+                <tr style={{ borderBottom: '2px solid #e5e7eb', textAlign: 'left', color: '#4b5563' }}>
+                  <th style={{ padding: '8px' }}>Product</th>
+                  <th style={{ padding: '8px' }}>Baseline</th>
+                  <th style={{ padding: '8px' }}>+Inward / −Out / −Sold</th>
+                  <th style={{ padding: '8px', background: '#eff6ff', color: '#1e40af' }}>Expected Now</th>
+                  <th style={{ padding: '8px' }}>Actual Count</th>
+                  <th style={{ padding: '8px' }}>Variance</th>
+                  <th style={{ padding: '8px', textAlign: 'right' }}>Stock Value</th>
+                </tr>
+              </thead>
+              <tbody>
+                {filteredNonBulkAudit.map(r => {
+                  const displayName =
+                    r.flavour && r.flavour.toLowerCase() !== r.item_name.toLowerCase()
+                      ? `${r.item_name} — ${r.flavour}`
+                      : r.item_name;
+                  const totalSold = Math.round((r.sold_qty + r.midDaySold) * 100) / 100;
+                  return (
+                    <tr key={r.id} style={{ borderBottom: '1px solid #f3f4f6' }}>
+                      <td style={{ padding: '8px', fontWeight: 600 }}>
+                        <div>{displayName}</div>
+                        <div style={{ fontSize: '11px', color: '#6b7280', fontWeight: 400 }}>
+                          {STOCK_CATEGORY_META[r.category_group]?.icon || '📦'} {r.sub_category} · {r.unit}
+                        </div>
+                      </td>
+                      <td style={{ padding: '8px', color: '#4b5563' }}>
+                        <strong>{r.quantity} {r.unit}</strong>
+                        <div style={{ fontSize: '11px', color: '#9ca3af' }}>{r.baseline_date}</div>
+                      </td>
+                      <td style={{ padding: '8px', fontSize: '12px' }}>
+                        <span style={{ color: '#059669' }}>+{r.inward_qty}</span>{' / '}
+                        <span style={{ color: '#dc2626' }}>−{r.outward_qty}</span>{' / '}
+                        <span style={{ color: '#2563eb' }}>−{totalSold}</span>
+                      </td>
+                      <td style={{ padding: '8px', fontWeight: 700, background: '#eff6ff', color: '#1e3a8a' }}>
+                        {r.expectedNow} {r.unit}
+                      </td>
+                      <td style={{ padding: '8px' }}>
+                        <input
+                          type="number"
+                          inputMode="decimal"
+                          min="0"
+                          step="any"
+                          placeholder={`${r.expectedNow}`}
+                          value={brNonBulkActual[r.id] ?? ''}
+                          onChange={e => setBrNonBulkActual(prev => ({ ...prev, [r.id]: e.target.value }))}
+                          style={{ width: '84px', padding: '4px 6px', borderRadius: '6px', border: '1px solid #d1d5db', fontSize: '12px' }}
+                        />
+                      </td>
+                      <td style={{
+                        padding: '8px',
+                        fontWeight: 700,
+                        color: r.variance === null ? '#9ca3af' : r.variance === 0 ? '#166534' : r.variance < 0 ? '#991b1b' : '#b45309',
+                      }}>
+                        {r.variance === null ? '—' : r.variance === 0 ? 'OK' : r.variance > 0 ? `+${r.variance} ${r.unit}` : `${r.variance} ${r.unit}`}
+                      </td>
+                      <td style={{ padding: '8px', textAlign: 'right', fontWeight: 600 }}>
+                        {r.stockVal > 0 ? inr(r.stockVal) : '—'}
+                      </td>
+                    </tr>
+                  );
+                })}
+                {filteredNonBulkAudit.length === 0 && (
+                  <tr>
+                    <td colSpan={7} style={{ padding: '18px', textAlign: 'center', color: '#9ca3af' }}>
+                      No matching non-bulk items.
+                    </td>
+                  </tr>
+                )}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      )}
 
       {/* Company Auditor Compliance Checklist */}
       <div style={{ border: '1px solid #e5e7eb', borderRadius: '12px', padding: '20px', background: '#fff' }}>

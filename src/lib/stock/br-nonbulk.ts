@@ -277,7 +277,9 @@ export function matchRistaLineToNonBulk(
     itemText.includes('doublet bar') ||
     itemText.includes('65 ml') ||
     itemText.includes('65ml') ||
-    (itemText.includes('bar') && text.includes('impulse'))
+    itemText.includes('65 gm') ||
+    itemText.includes('65gm') ||
+    (itemText.includes('bar') && (text.includes('impulse') || itemText.includes('@')))
   ) {
     const mult = itemText.includes('2 sticks') ? 2 : 1;
     const sticks = items.filter(i => i.sub_category === 'Sticks & Bars');
@@ -288,6 +290,16 @@ export function matchRistaLineToNonBulk(
       matched = sticks.find(i => i.flavour.toLowerCase().includes('double choco'));
     } else if (itemText.includes('vanilla') && itemText.includes('chocolate')) {
       matched = sticks.find(i => i.flavour.toLowerCase().includes('vanilla choco'));
+    } else if (itemText.includes('mississippi mud')) {
+      matched = sticks.find(i => i.flavour.toLowerCase().includes('mississippi'));
+    } else if (itemText.includes('hazelnut')) {
+      matched = sticks.find(i => i.flavour.toLowerCase().includes('hazelnut'));
+    } else if (itemText.includes('dubai')) {
+      matched = sticks.find(i => i.flavour.toLowerCase().includes('dubai'));
+    } else if (itemText.includes('mango')) {
+      matched = sticks.find(i => i.flavour.toLowerCase().includes('mango'));
+    } else if (itemText.includes('cotton candy')) {
+      matched = sticks.find(i => i.flavour.toLowerCase().includes('cotton candy'));
     }
     if (matched) return [{ itemId: matched.id, deductQty: qty * mult }];
   }
@@ -312,7 +324,7 @@ export function matchRistaLineToNonBulk(
     const m = findBakery('tiramisu cheesecake');
     if (m) return [{ itemId: m.id, deductQty: qty }];
   }
-  if (itemText.includes('classic cheesecake')) {
+  if (itemText.includes('classic cheesecake') || itemText.includes('cheesecake classic')) {
     const m = items.find(i => i.category_group === 'Bakery & Waffles' && i.item_name.toLowerCase() === 'cheesecake');
     if (m) return [{ itemId: m.id, deductQty: qty }];
   }
