@@ -13,9 +13,10 @@ import { BR_BRAND_ID, isRollCakeItem } from '@/lib/br';
 import {
   PANCAKES_BRAND_ID,
   PancakeMenuRecipe,
-  PancakeReportRow,
+  PancakePrepRecipe,
 } from '@/lib/pancakes';
 import { matchWaffleRecipe } from '@/lib/stock/waffle-recipes';
+import { unitFactor } from '@/lib/stock/units';
 import {
   NonBulkLiveRow,
   NonBulkMovement,
@@ -60,6 +61,8 @@ type StockAuditRow = {
   isRollCake?: boolean;
   tareGrams?: number;
   fullBoxGrams?: number;
+  isGelato?: boolean;
+  ristaAliases?: string[];
   unit: string;
   baselineQty: number | null;
   baselineDate: string | null;
@@ -68,6 +71,8 @@ type StockAuditRow = {
   prepIn?: number;
   prepOut?: number;
   wastage: number;
+  dbSoldBeforeAuditDate: number;
+  dbSoldOnAuditDate: number;
   soldConsumption: number;
   replacementAdj: number;
   expectedQty: number | null;
@@ -88,6 +93,78 @@ type ReplacementEntry = {
   reason: string;
 };
 
+type BrServingSize = {
+  id: string;
+  name: string;
+  grams_ice_cream: number;
+  grams_gelato: number;
+  is_active: boolean;
+};
+
+type BrSalesMapEntry = {
+  sales_key: string;
+  item_id: string | null;
+  size_id: string | null;
+  is_ignored: boolean;
+};
+
+function brSalesKey(name: string, variant = ''): string {
+  const n = (name || '').toLowerCase().trim();
+  const v = (variant || '').toLowerCase().trim();
+  return (v ? `${n} | ${v}` : n).trim();
+}
+
+function brNorm2(t: string): string {
+  const cleaned = (t || '')
+    .toLowerCase()
+    .replace(/&/g, ' and ')
+    .replace(/'/g, '')
+    .replace(/[^a-z0-9@]+/g, ' ')
+    .trim();
+  if (!cleaned) return '  ';
+  const words = cleaned.split(/\s+/).filter(Boolean).map(w => {
+    if (w === 'and') return 'n';
+    if (w.length > 4 && /ies$/.test(w)) return w.replace(/ies$/, 'y');
+    if (w.length > 3 && /[^s]s$/.test(w)) return w.replace(/s$/, '');
+    return w;
+  });
+  return ` ${words.join(' ')} `;
+}
+
+function brLineSize(pText: string): string | null {
+  const t = brNorm2(pText);
+  if (t.includes(' roll cake ')) {
+    if (t.includes(' slice ')) {
+      if (t.includes(' iranian ')) return 'Iranian Roll Cake Slice';
+      return 'Roll Cake Slice';
+    }
+    if (t.includes(' iranian ') || t.includes(' 637 ') || t.includes(' 637gm ') || t.includes(' 637g ')) {
+      return 'Iranian Roll Cake 637 gm';
+    }
+    return 'Roll Cake 900 gm';
+  }
+  if (t.includes(' milkshake ') || t.includes(' shake ')) return 'Milkshake Scoop';
+  if (t.includes(' waffle ') && !t.includes(' cone ')) return 'Waffle Scoop';
+  if (t.includes(' sundae ') && !t.includes(' cup ') && !t.includes(' prepack ')) return 'Sundae Scoop';
+  if (
+    t.includes('@') || t.includes(' factory ') || t.includes(' sealed ') || t.includes(' prepack ') ||
+    t.includes(' pre pack ') || t.includes(' cup ') || t.includes(' stick ') || t.includes(' bar ') ||
+    t.includes(' cake ') || t.includes(' slice ') || t.includes(' cone ') || t.includes(' waffle ') ||
+    t.includes(' brownie ') || t.includes(' sprinkle ') || t.includes(' water ') ||
+    (t.includes(' chip ') && !t.includes(' scoop ') && !t.includes(' ml '))
+  ) {
+    return 'SKIP';
+  }
+  if (t.includes(' small ')) return 'Small Scoop';
+  if (t.includes(' double ')) return 'Double Scoop';
+  if (t.includes(' regular ') || t.includes(' single ')) return 'Regular Scoop';
+  if (t.includes(' 1000 ml ') || t.includes(' 1000ml ') || t.includes(' party ')) return 'Party Pack';
+  if (t.includes(' happiness ')) return 'Happiness Pack';
+  if (t.includes(' 700 ml ') || t.includes(' 700ml ') || t.includes(' value ')) return 'Value Pack';
+  if (t.includes(' 500 ml ') || t.includes(' 500ml ') || t.includes(' family ')) return 'Family Pack';
+  return null;
+}
+
 type PancakeSalesMapEntry = {
   sales_key: string;
   recipe_id: string | null;
@@ -101,28 +178,56 @@ function matchPancakeRistaItem(
 ): { recipe: PancakeMenuRecipe | null; ignored: boolean } {
   const sk = `${sold.item_name.trim().toLowerCase()}|${(sold.variant || '').trim().toLowerCase()}`;
   const catLower = (sold.category || '').toLowerCase();
+  const typeLower = (sold.item_type || '').toLowerCase();
   const saved = salesMap[sk];
   if (saved?.ignored) return { recipe: null, ignored: true };
   if (saved?.recipe_id) {
     const rec = recipes.find(r => r.id === saved.recipe_id) || null;
     if (rec) return { recipe: rec, ignored: false };
   }
-  if (sk.includes('nutella pastry') || sk.includes('nutella cake')) {
+  if (
+    sk.includes('nutella pastry') ||
+    sk.includes('nutella cake') ||
+    sk.includes('nutella injection') ||
+    sk.includes('pocket waffle combo') ||
+    sk.includes('waffle meal combo') ||
+    sk.startsWith('surprises|') ||
+    sk.includes('assorted macaron box')
+  ) {
     return { recipe: null, ignored: true };
   }
   const candidates = recipes
     .filter(r => {
       if (!r.is_active) return false;
       if (r.product_type === 'Pancake') {
-        const is12 = /12\s*p/i.test(sk);
-        const is6 = /6\s*p/i.test(sk);
-        if (r.serving_size === '12 Pc' && !is12) return false;
-        if (r.serving_size === '6 Pc' && !is6) return false;
+        if (r.serving_size === '12 Pc' && !/12\s*p/i.test(sk)) return false;
+        if (r.serving_size === '6 Pc' && !/6\s*p/i.test(sk)) return false;
         if (!sk.includes('pancake') && !catLower.includes('pancake')) return false;
+      } else if (r.product_type === 'Gourmet Pancake') {
+        if (
+          !sk.includes('pancake') &&
+          !catLower.includes('pancake') &&
+          !sk.includes('tres leche') &&
+          !sk.includes('tiramisu') &&
+          !sk.includes('blueberry crumble') &&
+          !sk.includes('triple cookie')
+        ) return false;
+      } else if (r.product_type === 'Waffle Cake') {
+        if (!sk.includes('waffle cake')) return false;
+        if (r.serving_size === 'Double Layer' && !sk.includes('double layer')) return false;
+        if (r.serving_size === 'Single Layer' && sk.includes('double layer')) return false;
+      } else if (r.product_type === 'Pocket Waffle') {
+        if (!sk.includes('pocket') || sk.includes('combo')) return false;
       } else if (r.product_type === 'Waffle') {
-        if (!sk.includes('waffle')) return false;
+        if (!sk.includes('waffle') || sk.includes('waffle cake') || sk.includes('pocket') || sk.includes('combo')) return false;
       } else if (r.product_type === 'French Crepe') {
         if (!sk.includes('crepe') && !catLower.includes('crepe')) return false;
+      } else if (r.product_type === 'Milkshake') {
+        if (r.serving_size === 'King Kong' && !sk.includes('king kong')) return false;
+        if (r.serving_size === '300ml' && sk.includes('king kong')) return false;
+        if ((r.serving_size === 'King Kong' || r.serving_size === '300ml') && !sk.includes('shake') && !catLower.includes('beverage')) return false;
+      } else if (r.product_type === 'Add-On') {
+        if (typeLower !== 'add on' && !catLower.includes('topping')) return false;
       }
       const pName = r.product_name.toLowerCase();
       if (sk.includes(pName)) return true;
@@ -132,8 +237,75 @@ function matchPancakeRistaItem(
         .filter(Boolean);
       return kws.some(kw => sk.includes(kw));
     })
-    .sort((a, b) => b.product_name.length - a.product_name.length);
+    .sort((a, b) => {
+      const aExact = sk.includes(a.product_name.toLowerCase()) ? 0 : 1;
+      const bExact = sk.includes(b.product_name.toLowerCase()) ? 0 : 1;
+      if (aExact !== bExact) return aExact - bExact;
+      return b.product_name.length - a.product_name.length;
+    });
   return { recipe: candidates[0] || null, ignored: false };
+}
+
+function pickStartCount<T extends { count_date: string; session?: string | null }>(
+  counts: T[],
+  startDate: string,
+  auditDate: string
+): T | null {
+  if (counts.length === 0) return null;
+  const prevDate = addDays(startDate, -1);
+
+  const exactOpen = counts.find(c => c.count_date === startDate && c.session === 'opening');
+  if (exactOpen) return exactOpen;
+
+  const prevClose = counts.find(c => c.count_date === prevDate && c.session === 'closing');
+  if (prevClose) return prevClose;
+
+  const exactClose = counts.find(c => c.count_date === startDate && (c.session === 'closing' || !c.session));
+  if (exactClose) return exactClose;
+
+  const after = counts
+    .filter(c => c.count_date > startDate && c.count_date <= auditDate)
+    .sort((a, b) => {
+      const cmp = a.count_date.localeCompare(b.count_date);
+      if (cmp !== 0) return cmp;
+      if (a.session === b.session) return 0;
+      return a.session === 'opening' ? -1 : 1;
+    });
+  return after[0] || null;
+}
+
+async function fetchAllBrSalesDaily(
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  supabase: any,
+  storeId: string,
+  fromDate: string,
+  toDate: string
+): Promise<Array<{ entry_date: string; item_id: string; grams: number }>> {
+  if (fromDate > toDate) return [];
+  const chunks: Array<{ from: string; to: string }> = [];
+  let cur = fromDate;
+  while (cur <= toDate) {
+    const endCandidate = addDays(cur, 14);
+    const chunkEnd = endCandidate <= toDate ? endCandidate : toDate;
+    chunks.push({ from: cur, to: chunkEnd });
+    cur = addDays(chunkEnd, 1);
+  }
+  const results = await Promise.all(
+    chunks.map(c =>
+      supabase.rpc('br_sales_daily_flavour', {
+        p_store_id: storeId,
+        p_from: c.from,
+        p_to: c.to,
+      })
+    )
+  );
+  const all: Array<{ entry_date: string; item_id: string; grams: number }> = [];
+  for (const res of results) {
+    if (Array.isArray(res.data)) {
+      all.push(...(res.data as Array<{ entry_date: string; item_id: string; grams: number }>));
+    }
+  }
+  return all;
 }
 
 const DENOMS = [500, 200, 100, 50, 20, 10] as const;
@@ -168,6 +340,8 @@ export default function LiveStoreAuditPage() {
   const [stores, setStores] = useState<StoreOption[]>([]);
   const [selectedStoreId, setSelectedStoreId] = useState<string>('');
   const [auditDate, setAuditDate] = useState<string>(istDate());
+  const [inventoryStartDate, setInventoryStartDate] = useState<string>('');
+  const [autoStartDate, setAutoStartDate] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
 
   // Cash state
@@ -197,9 +371,11 @@ export default function LiveStoreAuditPage() {
   } | null>(null);
   const [uploadWarning, setUploadWarning] = useState<string | null>(null);
 
-  // Stock state
-  const [stockRows, setStockRows] = useState<StockAuditRow[]>([]);
-  const [unmappedSkus, setUnmappedSkus] = useState<Array<{ name: string; qty: number }>>([]);
+  // Stock state (DB baseline separated from live mid-day sales, replacements & user inputs)
+  const [baseStockRows, setBaseStockRows] = useState<StockAuditRow[]>([]);
+  const [actualQtyMap, setActualQtyMap] = useState<Record<string, string>>({});
+  const [sealedWeightsMap, setSealedWeightsMap] = useState<Record<string, string[]>>({});
+  const [openGrossMap, setOpenGrossMap] = useState<Record<string, string>>({});
   const [stockSearch, setStockSearch] = useState('');
   const [savingAuditBulks, setSavingAuditBulks] = useState(false);
   const [alsoSaveClosing, setAlsoSaveClosing] = useState(true);
@@ -208,6 +384,7 @@ export default function LiveStoreAuditPage() {
   // BR Non-Bulk Stock Audit state (Prepack, Cakes, Sticks & Bars, Bakery & Waffles, Syrups & Spreads)
   const [brNonBulkBase, setBrNonBulkBase] = useState<NonBulkStockItem[]>([]);
   const [brNonBulkRows, setBrNonBulkRows] = useState<NonBulkLiveRow[]>([]);
+  const [brNonBulkOnAuditDateSold, setBrNonBulkOnAuditDateSold] = useState<Record<string, number>>({});
   const [brNonBulkActual, setBrNonBulkActual] = useState<Record<string, string>>({});
   const [brNonBulkCat, setBrNonBulkCat] = useState<string>('All');
   const [brNonBulkSearch, setBrNonBulkSearch] = useState('');
@@ -217,6 +394,10 @@ export default function LiveStoreAuditPage() {
   // 99 Pancakes menu recipes & saved sales mappings (for mid-day Rista CSV deduction)
   const [pancakeRecipes, setPancakeRecipes] = useState<PancakeMenuRecipe[]>([]);
   const [pancakeSalesMap, setPancakeSalesMap] = useState<Record<string, PancakeSalesMapEntry>>({});
+
+  // BR serving sizes & saved sales mappings (for mid-day Rista CSV deduction)
+  const [brServingSizes, setBrServingSizes] = useState<BrServingSize[]>([]);
+  const [brSalesMap, setBrSalesMap] = useState<Record<string, BrSalesMapEntry>>({});
 
   // Customer Replacement / Unbilled Comp log
   const [replacements, setReplacements] = useState<ReplacementEntry[]>([]);
@@ -287,16 +468,22 @@ export default function LiveStoreAuditPage() {
     setLoading(true);
     try {
       const prevDate = addDays(auditDate, -1);
-      const lookbackDate = addDays(auditDate, -60);
 
       const isBR = selectedStore.brand_id === BR_BRAND_ID;
       const isPancakes = selectedStore.brand_id === PANCAKES_BRAND_ID;
+
+      const earliestTable = isBR
+        ? 'br_flavour_counts'
+        : isPancakes
+          ? 'pancake_stock_counts'
+          : 'stock_counts';
 
       const [
         { data: todayCash },
         { data: prevCash },
         { data: cashTxs },
         { data: existingSales },
+        { data: earliestCountRow },
       ] = await Promise.all([
         supabase
           .from('daily_cash_tally')
@@ -321,7 +508,23 @@ export default function LiveStoreAuditPage() {
           .eq('store_id', selectedStore.id)
           .eq('entry_date', auditDate)
           .maybeSingle(),
+        supabase
+          .from(earliestTable)
+          .select('count_date')
+          .eq('store_id', selectedStore.id)
+          .lte('count_date', auditDate)
+          .order('count_date', { ascending: true })
+          .limit(1)
+          .maybeSingle(),
       ]);
+
+      const detectedStartDate: string | null = earliestCountRow?.count_date ? String(earliestCountRow.count_date) : null;
+      setAutoStartDate(detectedStartDate);
+      const effectiveStartDate =
+        inventoryStartDate && inventoryStartDate <= auditDate
+          ? inventoryStartDate
+          : detectedStartDate || auditDate;
+      const countFetchFrom = addDays(effectiveStartDate, -2);
 
       const morning = todayCash?.find(c => c.tally_type === 'morning');
       let openingCash: number | null = null;
@@ -355,41 +558,83 @@ export default function LiveStoreAuditPage() {
         existingNetSales: existingSales?.net_sales != null ? Number(existingSales.net_sales) : null,
       });
 
+      // Paginated fetch helper for tables that may exceed PostgREST's 1,000-row single-response cap
+      const paginateTable = async <T,>(
+        buildQuery: () => {
+          range: (from: number, to: number) => PromiseLike<{ data: T[] | null; error: unknown }>;
+        }
+      ): Promise<T[]> => {
+        const pageSize = 1000;
+        const out: T[] = [];
+        for (let offset = 0; offset < 20000; offset += pageSize) {
+          const { data, error } = await buildQuery().range(offset, offset + pageSize - 1);
+          if (error || !data || data.length === 0) break;
+          out.push(...data);
+          if (data.length < pageSize) break;
+        }
+        return out;
+      };
+
       if (isBR) {
-        // Baskin Robbins live audit: load flavours, br_flavour_counts, purchase_orders, daily_wastage_log, br_bulk_tubs, existing sales, AND non-bulk stock/movements
+        // Baskin Robbins live audit: derive expected from when we started inventory -> auditDate (+deliv -waste -sold)
         const [
           { data: flvItems },
-          { data: brCounts },
-          { data: brDeliveries },
-          { data: brWastage },
+          brCounts,
+          brDeliveries,
+          brWastage,
           { data: brTubs },
-          { data: brSales },
+          brSalesDaily,
           { data: nbStockRows },
-          { data: nbMovRows },
+          nbMovRows,
+          { data: brSizesRows },
+          { data: brMapRows },
         ] = await Promise.all([
           supabase
             .from('items')
-            .select('id, name, tare_grams, full_box_grams, item_categories!inner(brand_id, is_flavour, name, sort_order)')
+            .select('id, name, rista_names, tare_grams, full_box_grams, item_categories!inner(brand_id, is_flavour, name, sort_order)')
             .eq('is_active', true)
             .eq('item_categories.brand_id', selectedStore.brand_id)
             .eq('item_categories.is_flavour', true)
             .order('name'),
-          supabase
-            .from('br_flavour_counts')
-            .select('item_id, count_date, session, unopened_boxes, sealed_grams, open_box_gross, grams')
-            .eq('store_id', selectedStore.id)
-            .gte('count_date', prevDate)
-            .lte('count_date', auditDate),
-          supabase
-            .from('purchase_orders')
-            .select('item_id, entry_date, quantity, movement')
-            .eq('store_id', selectedStore.id)
-            .eq('entry_date', auditDate),
-          supabase
-            .from('daily_wastage_log')
-            .select('item_id, entry_date, quantity_wasted')
-            .eq('store_id', selectedStore.id)
-            .eq('entry_date', auditDate),
+          paginateTable<{
+            item_id: string;
+            count_date: string;
+            session: string;
+            unopened_boxes: number;
+            sealed_grams: number | null;
+            open_box_gross: number;
+            grams: number;
+          }>(() =>
+            supabase
+              .from('br_flavour_counts')
+              .select('item_id, count_date, session, unopened_boxes, sealed_grams, open_box_gross, grams')
+              .eq('store_id', selectedStore.id)
+              .gte('count_date', countFetchFrom)
+              .lte('count_date', auditDate)
+              .order('count_date', { ascending: true })
+              .order('session', { ascending: true })
+              .order('item_id', { ascending: true })
+          ),
+          paginateTable<{ item_id: string; entry_date: string; quantity: number; movement: string }>(() =>
+            supabase
+              .from('purchase_orders')
+              .select('item_id, entry_date, quantity, movement')
+              .eq('store_id', selectedStore.id)
+              .gte('entry_date', effectiveStartDate)
+              .lte('entry_date', auditDate)
+              .order('entry_date', { ascending: true })
+              .order('id', { ascending: true })
+          ),
+          paginateTable<{ item_id: string; entry_date: string; quantity_wasted: number }>(() =>
+            supabase
+              .from('daily_wastage_log')
+              .select('item_id, entry_date, quantity_wasted')
+              .eq('store_id', selectedStore.id)
+              .gte('entry_date', effectiveStartDate)
+              .lte('entry_date', auditDate)
+              .order('entry_date', { ascending: true })
+              .order('id', { ascending: true })
+          ),
           supabase
             .from('br_bulk_tubs')
             .select('*')
@@ -397,47 +642,80 @@ export default function LiveStoreAuditPage() {
             .in('status', ['sealed', 'open'])
             .order('received_date', { ascending: true })
             .order('created_at', { ascending: true }),
-          supabase.rpc('br_sales_lines', { p_store_id: selectedStore.id, p_from: auditDate, p_to: auditDate }),
+          fetchAllBrSalesDaily(supabase, selectedStore.id, effectiveStartDate, auditDate),
           supabase
             .from('br_nonbulk_stock')
             .select('*')
             .eq('store_id', selectedStore.id)
             .order('sort_order', { ascending: true })
             .order('item_name', { ascending: true }),
+          paginateTable<NonBulkMovement>(() =>
+            supabase
+              .from('br_nonbulk_movements')
+              .select('id, store_id, nonbulk_item_id, entry_date, movement, quantity, po_reference, staff_member_id, created_at')
+              .eq('store_id', selectedStore.id)
+              .lte('entry_date', auditDate)
+              .order('entry_date', { ascending: true })
+              .order('id', { ascending: true })
+          ),
           supabase
-            .from('br_nonbulk_movements')
-            .select('id, store_id, nonbulk_item_id, entry_date, movement, quantity, po_reference, staff_member_id, created_at')
-            .eq('store_id', selectedStore.id)
-            .lte('entry_date', auditDate)
-            .order('entry_date', { ascending: true })
-            .limit(5000),
+            .from('br_serving_sizes')
+            .select('id, name, grams_ice_cream, grams_gelato, is_active')
+            .eq('brand_id', selectedStore.brand_id)
+            .eq('is_active', true),
+          supabase
+            .from('br_sales_map')
+            .select('sales_key, item_id, size_id, is_ignored')
+            .eq('brand_id', selectedStore.brand_id),
         ]);
 
-        // Baseline: prefer today's opening, fallback to yesterday's closing
-        const baselineMap: Record<string, { qty: number; date: string; session: string }> = {};
-        (brCounts || []).forEach(c => {
-          if (c.count_date === auditDate && c.session === 'opening') {
-            baselineMap[c.item_id] = { qty: Number(c.grams || 0), date: c.count_date, session: 'opening' };
-          } else if (c.count_date === prevDate && c.session === 'closing' && !baselineMap[c.item_id]) {
-            baselineMap[c.item_id] = { qty: Number(c.grams || 0), date: c.count_date, session: 'prev closing' };
+        const countsByItem: Record<string, typeof brCounts> = {};
+        brCounts.forEach(c => {
+          if (!countsByItem[c.item_id]) countsByItem[c.item_id] = [];
+          countsByItem[c.item_id].push(c);
+        });
+
+        // Baseline: starting count at effectiveStartDate (or earliest count after)
+        const baselineMap: Record<string, { qty: number; date: string; session: string; activityFrom: string }> = {};
+        Object.entries(countsByItem).forEach(([itemId, itemCounts]) => {
+          const picked = pickStartCount(itemCounts, effectiveStartDate, auditDate);
+          if (picked) {
+            const activityFrom = picked.session === 'opening' ? picked.count_date : addDays(picked.count_date, 1);
+            baselineMap[itemId] = {
+              qty: Number(picked.grams || 0),
+              date: picked.count_date,
+              session: picked.session,
+              activityFrom,
+            };
           }
         });
 
         const delivByItem: Record<string, number> = {};
-        (brDeliveries || []).forEach(d => {
+        brDeliveries.forEach(d => {
+          const base = baselineMap[d.item_id];
+          if (!base || d.entry_date < base.activityFrom || d.entry_date > auditDate) return;
           const sign = d.movement === 'transfer_out' ? -1 : 1;
           delivByItem[d.item_id] = (delivByItem[d.item_id] || 0) + sign * Number(d.quantity || 0);
         });
 
         const wasteByItem: Record<string, number> = {};
-        (brWastage || []).forEach(w => {
+        brWastage.forEach(w => {
+          const base = baselineMap[w.item_id];
+          if (!base || w.entry_date < base.activityFrom || w.entry_date > auditDate) return;
           wasteByItem[w.item_id] = (wasteByItem[w.item_id] || 0) + Number(w.quantity_wasted || 0);
         });
 
-        const soldByItem: Record<string, number> = {};
-        ((brSales || []) as Array<{ item_id: string | null; grams: number }>).forEach(s => {
-          if (s.item_id) {
-            soldByItem[s.item_id] = (soldByItem[s.item_id] || 0) + Number(s.grams || 0);
+        const soldBeforeByItem: Record<string, number> = {};
+        const soldOnDateByItem: Record<string, number> = {};
+        brSalesDaily.forEach(s => {
+          if (!s.item_id) return;
+          const base = baselineMap[s.item_id];
+          if (!base || s.entry_date < base.activityFrom || s.entry_date > auditDate) return;
+          const g = Number(s.grams || 0);
+          if (s.entry_date < auditDate) {
+            soldBeforeByItem[s.item_id] = (soldBeforeByItem[s.item_id] || 0) + g;
+          } else {
+            soldOnDateByItem[s.item_id] = (soldOnDateByItem[s.item_id] || 0) + g;
           }
         });
 
@@ -455,26 +733,37 @@ export default function LiveStoreAuditPage() {
         const sortedFlvs = ((flvItems || []) as unknown as Array<{
           id: string;
           name: string;
+          rista_names: string | null;
           tare_grams: number;
           full_box_grams: number | null;
           item_categories: { name: string; sort_order: number };
         }>).sort((a, b) => a.item_categories.sort_order - b.item_categories.sort_order || a.name.localeCompare(b.name));
 
+        const nextSealedMap: Record<string, string[]> = {};
         const rows: StockAuditRow[] = sortedFlvs.map(it => {
           const isRC = isRollCakeItem(it.name, it.item_categories.name);
+          const isGelato = /gelato/i.test(it.item_categories.name || '');
+          const aliases = [it.name, ...(it.rista_names || '').split(',')]
+            .map(a => brNorm2(a))
+            .filter(a => a.trim().length > 0);
           const tare = Number(it.tare_grams) > 0 ? Number(it.tare_grams) : (isRC ? 310 : EMPTY_BOX_GRAMS);
           const fullBox = Number(it.full_box_grams) > 0 ? Number(it.full_box_grams) : (isRC ? (it.name.toLowerCase().includes('iranian') ? 637 : 900) : FULL_BOX_GRAMS);
           const base = baselineMap[it.id] || null;
           const deliv = Math.round(delivByItem[it.id] || 0);
           const waste = Math.round(wasteByItem[it.id] || 0);
-          const sold = Math.round(soldByItem[it.id] || 0);
-          const expected = base ? Math.round(base.qty + deliv - waste - sold) : null;
+          const soldBefore = Math.round(soldBeforeByItem[it.id] || 0);
+          const soldOnDate = Math.round(soldOnDateByItem[it.id] || 0);
+          const totalSold = soldBefore + soldOnDate;
+          const expected = base ? Math.round(base.qty + deliv - waste - totalSold) : null;
           const sealedTubs = isRC ? [] : (sealedByItem[it.id] || []);
+          nextSealedMap[it.id] = sealedTubs.map(t => String(Math.round(t.gross_grams)));
           return {
             itemId: it.id,
             name: it.name,
             rangeName: it.item_categories.name,
             isRollCake: isRC,
+            isGelato,
+            ristaAliases: aliases,
             tareGrams: tare,
             fullBoxGrams: fullBox,
             unit: 'g',
@@ -483,22 +772,26 @@ export default function LiveStoreAuditPage() {
             baselineSession: base ? base.session : null,
             deliveries: deliv,
             wastage: waste,
-            soldConsumption: sold,
+            dbSoldBeforeAuditDate: soldBefore,
+            dbSoldOnAuditDate: soldOnDate,
+            soldConsumption: totalSold,
             replacementAdj: 0,
             expectedQty: expected,
             actualQty: '',
             trackedSealedTubs: sealedTubs,
             activeOpenTub: isRC ? null : (openByItem[it.id] || null),
-            actualSealedWeights: sealedTubs.map(t => String(Math.round(t.gross_grams))),
+            actualSealedWeights: nextSealedMap[it.id],
             actualOpenGross: '',
           };
         });
 
-        setStockRows(rows);
-        if (rows.length > 0 && !repGivenId) setRepGivenId(rows[0].itemId);
-        setUnmappedSkus([]);
+        setBaseStockRows(rows);
+        setActualQtyMap({});
+        setSealedWeightsMap(nextSealedMap);
+        setOpenGrossMap({});
+        if (rows.length > 0) setRepGivenId(prev => prev || rows[0].itemId);
 
-        // Compute live expected non-bulk stock up to auditDate
+        // Compute live expected non-bulk stock up to auditDate (avoiding double-count if mid-day CSV uploaded)
         const normalizedNB: NonBulkStockItem[] = ((nbStockRows || []) as unknown as NonBulkStockItem[]).map(r => ({
           ...r,
           pack_size: Number(r.pack_size) || 1,
@@ -506,54 +799,161 @@ export default function LiveStoreAuditPage() {
           baseline_date: r.baseline_date || '2026-12-06',
           tjuk_price: Number(r.tjuk_price) || 0,
         }));
-        let nbSalesRows: RistaSaleRow[] = [];
+        let nbSalesBeforeAudit: RistaSaleRow[] = [];
+        const nbOnAuditSoldMap: Record<string, number> = {};
         if (normalizedNB.length > 0) {
           const minBaseDate = normalizedNB.reduce(
             (min, r) => (r.baseline_date < min ? r.baseline_date : min),
             normalizedNB[0].baseline_date
           );
-          const { data: salesSinceBase } = await supabase
-            .from('daily_sales_items')
-            .select('item_name, variant, category, quantity_sold, daily_sales_summary!inner(store_id, entry_date)')
-            .eq('daily_sales_summary.store_id', selectedStore.id)
-            .gt('daily_sales_summary.entry_date', minBaseDate)
-            .lte('daily_sales_summary.entry_date', auditDate)
-            .limit(10000);
-          // eslint-disable-next-line @typescript-eslint/no-explicit-any
-          nbSalesRows = ((salesSinceBase || []) as any[]).map(row => ({
-            entry_date: row.daily_sales_summary?.entry_date || '',
-            item_name: row.item_name || '',
-            variant: row.variant || '',
-            category: row.category || '',
-            quantity_sold: Number(row.quantity_sold) || 0,
-          }));
+          type JoinedSaleItem = {
+            item_name: string;
+            variant: string | null;
+            category: string | null;
+            quantity_sold: number;
+            daily_sales_summary:
+              | { store_id: string; entry_date: string }
+              | Array<{ store_id: string; entry_date: string }>
+              | null;
+          };
+          const salesSinceBase = await paginateTable<JoinedSaleItem>(() =>
+            supabase
+              .from('daily_sales_items')
+              .select('item_name, variant, category, quantity_sold, daily_sales_summary!inner(store_id, entry_date)')
+              .eq('daily_sales_summary.store_id', selectedStore.id)
+              .gt('daily_sales_summary.entry_date', minBaseDate)
+              .lte('daily_sales_summary.entry_date', auditDate)
+              .order('id', { ascending: true }) as unknown as {
+                range: (from: number, to: number) => PromiseLike<{ data: JoinedSaleItem[] | null; error: unknown }>;
+              }
+          );
+          const allNbSales: RistaSaleRow[] = salesSinceBase.map(row => {
+            const dss = Array.isArray(row.daily_sales_summary)
+              ? row.daily_sales_summary[0]
+              : row.daily_sales_summary;
+            return {
+              entry_date: dss?.entry_date || '',
+              item_name: row.item_name || '',
+              variant: row.variant || '',
+              category: row.category || '',
+              quantity_sold: Number(row.quantity_sold) || 0,
+            };
+          });
+          nbSalesBeforeAudit = allNbSales.filter(s => s.entry_date < auditDate);
+          const baselineById: Record<string, string> = {};
+          normalizedNB.forEach(it => {
+            baselineById[it.id] = it.baseline_date;
+          });
+          allNbSales
+            .filter(s => s.entry_date === auditDate)
+            .forEach(s => {
+              const matches = matchRistaLineToNonBulk(s, normalizedNB);
+              matches.forEach(m => {
+                if (s.entry_date > (baselineById[m.itemId] || '')) {
+                  nbOnAuditSoldMap[m.itemId] = (nbOnAuditSoldMap[m.itemId] || 0) + m.deductQty;
+                }
+              });
+            });
         }
         setBrNonBulkBase(normalizedNB);
         setBrNonBulkRows(
           computeLiveNonBulkStock({
             items: normalizedNB,
-            movements: (nbMovRows || []) as unknown as NonBulkMovement[],
-            salesRows: nbSalesRows,
+            movements: nbMovRows,
+            salesRows: nbSalesBeforeAudit,
           })
         );
+        setBrNonBulkOnAuditDateSold(nbOnAuditSoldMap);
         setBrNonBulkActual({});
         setNonBulkSaveMsg(null);
+        setBrServingSizes(
+          ((brSizesRows || []) as unknown as BrServingSize[]).map(sz => ({
+            ...sz,
+            grams_ice_cream: Number(sz.grams_ice_cream) || 0,
+            grams_gelato: Number(sz.grams_gelato) || 0,
+          }))
+        );
+        const brMapObj: Record<string, BrSalesMapEntry> = {};
+        ((brMapRows || []) as unknown as BrSalesMapEntry[]).forEach(m => {
+          brMapObj[m.sales_key.trim().toLowerCase()] = m;
+        });
+        setBrSalesMap(brMapObj);
         setPancakeRecipes([]);
         setPancakeSalesMap({});
       } else if (isPancakes) {
+        setBrServingSizes([]);
+        setBrSalesMap({});
         setBrNonBulkBase([]);
         setBrNonBulkRows([]);
+        setBrNonBulkOnAuditDateSold({});
         setBrNonBulkActual({});
         const [
-          { data: repData },
+          { data: itemsData },
+          pkCounts,
+          pkDeliveries,
+          pkPrepLogs,
+          { data: prepRecipeRows },
+          pkWastage,
           { data: recipeRows },
           { data: mapRows },
         ] = await Promise.all([
-          supabase.rpc('pancake_period_report', {
-            p_store_id: selectedStore.id,
-            p_from: auditDate,
-            p_to: auditDate,
-          }),
+          supabase
+            .from('items')
+            .select('id, name, uom, item_categories!inner(brand_id, name, sort_order)')
+            .eq('is_active', true)
+            .eq('count_frequency', 'daily')
+            .eq('item_categories.brand_id', selectedStore.brand_id)
+            .order('name'),
+          paginateTable<{
+            item_id: string;
+            count_date: string;
+            session: string;
+            quantity: number;
+          }>(() =>
+            supabase
+              .from('pancake_stock_counts')
+              .select('item_id, count_date, session, quantity')
+              .eq('store_id', selectedStore.id)
+              .gte('count_date', countFetchFrom)
+              .lte('count_date', auditDate)
+              .order('count_date', { ascending: true })
+              .order('session', { ascending: true })
+              .order('item_id', { ascending: true })
+          ),
+          paginateTable<{ item_id: string; entry_date: string; quantity: number; movement: string }>(() =>
+            supabase
+              .from('purchase_orders')
+              .select('item_id, entry_date, quantity, movement')
+              .eq('store_id', selectedStore.id)
+              .gte('entry_date', effectiveStartDate)
+              .lte('entry_date', auditDate)
+              .order('entry_date', { ascending: true })
+              .order('id', { ascending: true })
+          ),
+          paginateTable<{ recipe_code: string; entry_date: string; quantity: number }>(() =>
+            supabase
+              .from('daily_prep_logs')
+              .select('recipe_code, entry_date, quantity')
+              .eq('store_id', selectedStore.id)
+              .gte('entry_date', effectiveStartDate)
+              .lte('entry_date', auditDate)
+              .order('entry_date', { ascending: true })
+              .order('id', { ascending: true })
+          ),
+          supabase
+            .from('pancake_prep_recipes')
+            .select('id, brand_id, code, name, unit_label, output_item_id, output_grams_per_unit, ingredients')
+            .eq('brand_id', selectedStore.brand_id),
+          paginateTable<{ item_id: string; entry_date: string; quantity_wasted: number }>(() =>
+            supabase
+              .from('daily_wastage_log')
+              .select('item_id, entry_date, quantity_wasted')
+              .eq('store_id', selectedStore.id)
+              .gte('entry_date', effectiveStartDate)
+              .lte('entry_date', auditDate)
+              .order('entry_date', { ascending: true })
+              .order('id', { ascending: true })
+          ),
           supabase
             .from('pancake_menu_recipes')
             .select('id, brand_id, product_type, product_name, serving_size, match_words, ingredients, is_active')
@@ -565,23 +965,199 @@ export default function LiveStoreAuditPage() {
             .eq('brand_id', selectedStore.brand_id),
         ]);
 
-        const rows: StockAuditRow[] = ((repData || []) as PancakeReportRow[]).map(r => {
-          const unit = r.uom === 'ml' ? 'ml' : r.uom === 'pieces' ? 'pcs' : 'g';
+        const sortedItems = ((itemsData || []) as unknown as Array<{
+          id: string;
+          name: string;
+          uom: string;
+          item_categories: { name: string; sort_order: number };
+        }>).sort((a, b) => a.item_categories.sort_order - b.item_categories.sort_order || a.name.localeCompare(b.name));
+
+        const itemNameLookup = new Map<string, string>();
+        sortedItems.forEach(it => itemNameLookup.set(it.name.trim().toLowerCase(), it.id));
+
+        const countsByItem: Record<string, typeof pkCounts> = {};
+        const auditDateClosingByItem: Record<string, number> = {};
+        pkCounts.forEach(c => {
+          if (!countsByItem[c.item_id]) countsByItem[c.item_id] = [];
+          countsByItem[c.item_id].push(c);
+          if (c.count_date === auditDate && c.session === 'closing') {
+            auditDateClosingByItem[c.item_id] = Number(c.quantity || 0);
+          }
+        });
+
+        const baselineMap: Record<string, { qty: number; date: string; session: string; activityFrom: string }> = {};
+        Object.entries(countsByItem).forEach(([itemId, itemCounts]) => {
+          const picked = pickStartCount(itemCounts, effectiveStartDate, auditDate);
+          if (picked) {
+            const activityFrom = picked.session === 'opening' ? picked.count_date : addDays(picked.count_date, 1);
+            baselineMap[itemId] = {
+              qty: Number(picked.quantity || 0),
+              date: picked.count_date,
+              session: picked.session,
+              activityFrom,
+            };
+          }
+        });
+
+        const delivByItem: Record<string, number> = {};
+        pkDeliveries.forEach(d => {
+          const base = baselineMap[d.item_id];
+          if (!base || d.entry_date < base.activityFrom || d.entry_date > auditDate) return;
+          const sign = d.movement === 'transfer_out' ? -1 : 1;
+          delivByItem[d.item_id] = (delivByItem[d.item_id] || 0) + sign * Number(d.quantity || 0);
+        });
+
+        const prepRecipesByCode = new Map<string, PancakePrepRecipe>();
+        ((prepRecipeRows || []) as unknown as PancakePrepRecipe[]).forEach(pr => {
+          prepRecipesByCode.set(pr.code, {
+            ...pr,
+            output_grams_per_unit: Number(pr.output_grams_per_unit) || 0,
+            ingredients: Array.isArray(pr.ingredients) ? pr.ingredients : [],
+          });
+        });
+
+        const prepInByItem: Record<string, number> = {};
+        const prepOutByItem: Record<string, number> = {};
+        pkPrepLogs.forEach(pl => {
+          const rec = prepRecipesByCode.get(pl.recipe_code);
+          if (!rec) return;
+          const q = Number(pl.quantity || 0);
+          if (rec.output_item_id && rec.output_grams_per_unit > 0) {
+            const base = baselineMap[rec.output_item_id];
+            if (base && pl.entry_date >= base.activityFrom && pl.entry_date <= auditDate) {
+              prepInByItem[rec.output_item_id] = (prepInByItem[rec.output_item_id] || 0) + q * rec.output_grams_per_unit;
+            }
+          }
+          rec.ingredients.forEach(ing => {
+            const ingItemId = ing.item_id || itemNameLookup.get((ing.item_name || '').trim().toLowerCase());
+            if (!ingItemId) return;
+            const base = baselineMap[ingItemId];
+            if (base && pl.entry_date >= base.activityFrom && pl.entry_date <= auditDate) {
+              prepOutByItem[ingItemId] = (prepOutByItem[ingItemId] || 0) + q * Number(ing.grams_per_unit || 0);
+            }
+          });
+        });
+
+        const wasteByItem: Record<string, number> = {};
+        pkWastage.forEach(w => {
+          const base = baselineMap[w.item_id];
+          if (!base || w.entry_date < base.activityFrom || w.entry_date > auditDate) return;
+          wasteByItem[w.item_id] = (wasteByItem[w.item_id] || 0) + Number(w.quantity_wasted || 0);
+        });
+
+        // Query pancake_sales_lines per distinct activityFrom window (typically just 1 window)
+        const distinctFroms = Array.from(
+          new Set(
+            Object.values(baselineMap)
+              .map(b => b.activityFrom)
+              .filter(d => d <= auditDate)
+          )
+        );
+        const soldBeforeByItem: Record<string, number> = {};
+        const soldOnDateByItem: Record<string, number> = {};
+        const yesterday = addDays(auditDate, -1);
+
+        const resolveIngItemId = (ing: { item_id?: string | null; item_name?: string | null }) =>
+          ing.item_id || itemNameLookup.get((ing.item_name || '').trim().toLowerCase()) || null;
+
+        // Fetch sales on auditDate once (if any item has activityFrom <= auditDate)
+        let auditDateSalesLines: Array<{
+          quantity: number;
+          recipe_id: string | null;
+          ingredients: Array<{ item_id: string | null; item_name: string; grams: number }>;
+        }> = [];
+        if (distinctFroms.length > 0) {
+          const { data: slAudit } = await supabase.rpc('pancake_sales_lines', {
+            p_store_id: selectedStore.id,
+            p_from: auditDate,
+            p_to: auditDate,
+          });
+          auditDateSalesLines = (slAudit || []) as typeof auditDateSalesLines;
+        }
+
+        // Fetch sales before auditDate per distinct activityFrom
+        const beforeSalesByFrom: Record<string, Record<string, number>> = {};
+        const fromsBeforeAudit = distinctFroms.filter(f => f <= yesterday);
+        if (fromsBeforeAudit.length > 0) {
+          const beforeResults = await Promise.all(
+            fromsBeforeAudit.map(async f => {
+              const { data: slData } = await supabase.rpc('pancake_sales_lines', {
+                p_store_id: selectedStore.id,
+                p_from: f,
+                p_to: yesterday,
+              });
+              const byItem: Record<string, number> = {};
+              ((slData || []) as typeof auditDateSalesLines).forEach(sl => {
+                if (!sl.recipe_id) return;
+                (sl.ingredients || []).forEach(ing => {
+                  const id = resolveIngItemId(ing);
+                  if (id) {
+                    byItem[id] = (byItem[id] || 0) + Number(sl.quantity || 0) * Number(ing.grams || 0);
+                  }
+                });
+              });
+              return [f, byItem] as const;
+            })
+          );
+          beforeResults.forEach(([f, map]) => {
+            beforeSalesByFrom[f] = map;
+          });
+        }
+
+        const onDateByItemAll: Record<string, number> = {};
+        auditDateSalesLines.forEach(sl => {
+          if (!sl.recipe_id) return;
+          (sl.ingredients || []).forEach(ing => {
+            const id = resolveIngItemId(ing);
+            if (id) {
+              onDateByItemAll[id] = (onDateByItemAll[id] || 0) + Number(sl.quantity || 0) * Number(ing.grams || 0);
+            }
+          });
+        });
+
+        sortedItems.forEach(it => {
+          const base = baselineMap[it.id];
+          if (!base || base.activityFrom > auditDate) return;
+          if (base.activityFrom <= yesterday && beforeSalesByFrom[base.activityFrom]) {
+            soldBeforeByItem[it.id] = beforeSalesByFrom[base.activityFrom][it.id] || 0;
+          }
+          soldOnDateByItem[it.id] = onDateByItemAll[it.id] || 0;
+        });
+
+        const nextActualMap: Record<string, string> = {};
+        const rows: StockAuditRow[] = sortedItems.map(it => {
+          const unit = it.uom === 'ml' ? 'ml' : it.uom === 'pieces' ? 'pcs' : 'g';
+          const base = baselineMap[it.id] || null;
+          const deliv = Math.round((delivByItem[it.id] || 0) * 10) / 10;
+          const prepIn = Math.round((prepInByItem[it.id] || 0) * 10) / 10;
+          const prepOut = Math.round((prepOutByItem[it.id] || 0) * 10) / 10;
+          const waste = Math.round((wasteByItem[it.id] || 0) * 10) / 10;
+          const soldBefore = Math.round((soldBeforeByItem[it.id] || 0) * 10) / 10;
+          const soldOnDate = Math.round((soldOnDateByItem[it.id] || 0) * 10) / 10;
+          const totalSold = Math.round((soldBefore + soldOnDate) * 10) / 10;
+          const expected = base
+            ? Math.round((base.qty + deliv + prepIn - prepOut - waste - totalSold) * 10) / 10
+            : null;
+          const actualVal = auditDateClosingByItem[it.id] !== undefined ? String(auditDateClosingByItem[it.id]) : '';
+          if (actualVal !== '') nextActualMap[it.id] = actualVal;
           return {
-            itemId: r.item_id,
-            name: r.item_name,
-            rangeName: r.category_name,
+            itemId: it.id,
+            name: it.name,
+            rangeName: it.item_categories.name,
             unit,
-            baselineQty: r.opening !== null ? Number(r.opening) : null,
-            baselineDate: r.opening_date,
-            deliveries: Number(r.received || 0),
-            prepIn: Number(r.prep_in || 0),
-            prepOut: Number(r.prep_out || 0),
-            wastage: Number(r.wasted || 0),
-            soldConsumption: Number(r.sold || 0),
+            baselineQty: base ? base.qty : null,
+            baselineDate: base ? base.date : null,
+            baselineSession: base ? base.session : null,
+            deliveries: deliv,
+            prepIn,
+            prepOut,
+            wastage: waste,
+            dbSoldBeforeAuditDate: soldBefore,
+            dbSoldOnAuditDate: soldOnDate,
+            soldConsumption: totalSold,
             replacementAdj: 0,
-            expectedQty: r.expected_closing !== null ? Number(r.expected_closing) : null,
-            actualQty: r.closing !== null ? String(Number(r.closing)) : '',
+            expectedQty: expected,
+            actualQty: actualVal,
           };
         });
 
@@ -596,67 +1172,169 @@ export default function LiveStoreAuditPage() {
 
         setPancakeRecipes(parsedRecipes);
         setPancakeSalesMap(mapObj);
-        setStockRows(rows);
-        if (rows.length > 0 && !repGivenId) setRepGivenId(rows[0].itemId);
-        setUnmappedSkus([]);
+        setBaseStockRows(rows);
+        setActualQtyMap(nextActualMap);
+        setSealedWeightsMap({});
+        setOpenGrossMap({});
+        if (rows.length > 0) setRepGivenId(prev => prev || rows[0].itemId);
       } else {
+        setBrServingSizes([]);
+        setBrSalesMap({});
         setBrNonBulkBase([]);
         setBrNonBulkRows([]);
+        setBrNonBulkOnAuditDateSold({});
         setBrNonBulkActual({});
         setPancakeRecipes([]);
         setPancakeSalesMap({});
-        const [{ data: items }, { data: counts }, { data: deliveries }, { data: wastage }] = await Promise.all([
+        const [
+          { data: items },
+          counts,
+          deliveries,
+          wastage,
+          prepLogs,
+          { data: prepRecipeRows },
+          { data: consumptionUploads },
+        ] = await Promise.all([
           supabase
             .from('items')
-            .select('id, name, uom, item_categories!inner(brand_id)')
+            .select('id, name, uom, rista_sku, item_categories!inner(brand_id)')
             .eq('is_active', true)
             .eq('item_categories.brand_id', selectedStore.brand_id)
             .order('name'),
+          paginateTable<{ item_id: string; count_date: string; quantity: number }>(() =>
+            supabase
+              .from('stock_counts')
+              .select('item_id, count_date, quantity')
+              .eq('store_id', selectedStore.id)
+              .gte('count_date', effectiveStartDate)
+              .lte('count_date', auditDate)
+              .order('count_date', { ascending: true })
+              .order('item_id', { ascending: true })
+          ),
+          paginateTable<{ item_id: string; entry_date: string; quantity: number; movement: string }>(() =>
+            supabase
+              .from('purchase_orders')
+              .select('item_id, entry_date, quantity, movement')
+              .eq('store_id', selectedStore.id)
+              .gte('entry_date', effectiveStartDate)
+              .lte('entry_date', auditDate)
+              .order('entry_date', { ascending: true })
+              .order('id', { ascending: true })
+          ),
+          paginateTable<{ item_id: string; entry_date: string; quantity_wasted: number }>(() =>
+            supabase
+              .from('daily_wastage_log')
+              .select('item_id, entry_date, quantity_wasted')
+              .eq('store_id', selectedStore.id)
+              .gte('entry_date', effectiveStartDate)
+              .lte('entry_date', auditDate)
+              .order('entry_date', { ascending: true })
+              .order('id', { ascending: true })
+          ),
+          paginateTable<{ recipe_code: string; entry_date: string; quantity: number }>(() =>
+            supabase
+              .from('daily_prep_logs')
+              .select('recipe_code, entry_date, quantity')
+              .eq('store_id', selectedStore.id)
+              .gte('entry_date', effectiveStartDate)
+              .lte('entry_date', auditDate)
+              .order('entry_date', { ascending: true })
+              .order('id', { ascending: true })
+          ),
           supabase
-            .from('stock_counts')
-            .select('item_id, count_date, quantity')
-            .eq('store_id', selectedStore.id)
-            .lte('count_date', auditDate)
-            .gte('count_date', lookbackDate)
-            .order('count_date', { ascending: false })
-            .limit(5000),
+            .from('pancake_prep_recipes')
+            .select('id, brand_id, code, name, unit_label, output_item_id, output_grams_per_unit, ingredients')
+            .eq('brand_id', selectedStore.brand_id),
           supabase
-            .from('purchase_orders')
-            .select('item_id, entry_date, quantity, movement')
+            .from('rista_consumption_uploads')
+            .select('id, date_from, date_to')
             .eq('store_id', selectedStore.id)
-            .gte('entry_date', lookbackDate)
-            .lte('entry_date', auditDate),
-          supabase
-            .from('daily_wastage_log')
-            .select('item_id, entry_date, quantity_wasted')
-            .eq('store_id', selectedStore.id)
-            .gte('entry_date', lookbackDate)
-            .lte('entry_date', auditDate),
+            .gte('date_from', effectiveStartDate)
+            .lte('date_to', auditDate),
         ]);
 
-        const latestCount: Record<string, { qty: number; date: string }> = {};
-        (counts || []).forEach(c => {
-          if (!latestCount[c.item_id]) {
-            latestCount[c.item_id] = { qty: Number(c.quantity || 0), date: c.count_date };
+        const countsByItem: Record<string, typeof counts> = {};
+        counts.forEach(c => {
+          if (!countsByItem[c.item_id]) countsByItem[c.item_id] = [];
+          countsByItem[c.item_id].push(c);
+        });
+
+        const startCount: Record<string, { qty: number; date: string; activityFrom: string }> = {};
+        Object.entries(countsByItem).forEach(([itemId, itemCounts]) => {
+          const picked = itemCounts[0];
+          if (picked) {
+            startCount[itemId] = {
+              qty: Number(picked.quantity || 0),
+              date: picked.count_date,
+              activityFrom: addDays(picked.count_date, 1),
+            };
           }
         });
 
         const delivByItem: Record<string, number> = {};
-        (deliveries || []).forEach(d => {
-          const baseDate = latestCount[d.item_id]?.date;
-          if (!baseDate || d.entry_date > baseDate) {
-            const sign = d.movement === 'transfer_out' ? -1 : 1;
-            delivByItem[d.item_id] = (delivByItem[d.item_id] || 0) + sign * Number(d.quantity || 0);
-          }
+        deliveries.forEach(d => {
+          const base = startCount[d.item_id];
+          if (!base || d.entry_date < base.activityFrom || d.entry_date > auditDate) return;
+          const sign = d.movement === 'transfer_out' ? -1 : 1;
+          delivByItem[d.item_id] = (delivByItem[d.item_id] || 0) + sign * Number(d.quantity || 0);
         });
 
         const wasteByItem: Record<string, number> = {};
-        (wastage || []).forEach(w => {
-          const baseDate = latestCount[w.item_id]?.date;
-          if (!baseDate || w.entry_date > baseDate) {
-            wasteByItem[w.item_id] = (wasteByItem[w.item_id] || 0) + Number(w.quantity_wasted || 0);
-          }
+        wastage.forEach(w => {
+          const base = startCount[w.item_id];
+          if (!base || w.entry_date < base.activityFrom || w.entry_date > auditDate) return;
+          wasteByItem[w.item_id] = (wasteByItem[w.item_id] || 0) + Number(w.quantity_wasted || 0);
         });
+
+        const prepRecipesByCode = new Map<string, PancakePrepRecipe>();
+        ((prepRecipeRows || []) as unknown as PancakePrepRecipe[]).forEach(pr => {
+          prepRecipesByCode.set(pr.code, {
+            ...pr,
+            output_grams_per_unit: Number(pr.output_grams_per_unit) || 0,
+            ingredients: Array.isArray(pr.ingredients) ? pr.ingredients : [],
+          });
+        });
+
+        const genericNameLookup = new Map<string, string>();
+        (items || []).forEach((it: Record<string, unknown>) => {
+          genericNameLookup.set(String(it.name || '').trim().toLowerCase(), String(it.id));
+        });
+
+        const prepInByItem: Record<string, number> = {};
+        const prepOutByItem: Record<string, number> = {};
+        prepLogs.forEach(pl => {
+          const rec = prepRecipesByCode.get(pl.recipe_code);
+          if (!rec) return;
+          const q = Number(pl.quantity || 0);
+          if (rec.output_item_id && rec.output_grams_per_unit > 0) {
+            const base = startCount[rec.output_item_id];
+            if (base && pl.entry_date >= base.activityFrom && pl.entry_date <= auditDate) {
+              prepInByItem[rec.output_item_id] = (prepInByItem[rec.output_item_id] || 0) + q * rec.output_grams_per_unit;
+            }
+          }
+          rec.ingredients.forEach(ing => {
+            const ingItemId = ing.item_id || genericNameLookup.get((ing.item_name || '').trim().toLowerCase());
+            if (!ingItemId) return;
+            const base = startCount[ingItemId];
+            if (base && pl.entry_date >= base.activityFrom && pl.entry_date <= auditDate) {
+              prepOutByItem[ingItemId] = (prepOutByItem[ingItemId] || 0) + q * Number(ing.grams_per_unit || 0);
+            }
+          });
+        });
+
+        // Stored Rista consumption lines for generic stores
+        const uploadIds = (consumptionUploads || []).map(u => u.id);
+        const uploadMeta = new Map((consumptionUploads || []).map(u => [u.id, u]));
+        let consumptionLines: Array<{ upload_id: string; sku: string; ideal_qty: number; unit: string }> = [];
+        if (uploadIds.length > 0) {
+          consumptionLines = await paginateTable<{ upload_id: string; sku: string; ideal_qty: number; unit: string }>(() =>
+            supabase
+              .from('rista_consumption_lines')
+              .select('upload_id, sku, ideal_qty, unit')
+              .in('upload_id', uploadIds)
+              .order('id', { ascending: true })
+          );
+        }
 
         // Filter out disposables (cups, napkins, spoons, bags, etc.)
         const sellableItems = (items || []).filter(
@@ -665,33 +1343,61 @@ export default function LiveStoreAuditPage() {
 
         const rows: StockAuditRow[] = sellableItems.map((it: Record<string, unknown>) => {
           const id = String(it.id);
-          const base = latestCount[id] || null;
+          const uom = String(it.uom || '');
+          const sku = it.rista_sku ? String(it.rista_sku) : null;
+          const base = startCount[id] || null;
           const deliv = delivByItem[id] || 0;
+          const prepIn = prepInByItem[id] || 0;
+          const prepOut = prepOutByItem[id] || 0;
           const waste = wasteByItem[id] || 0;
-          const expected = base ? base.qty + deliv - waste : null;
+
+          let soldBefore = 0;
+          let soldOnDate = 0;
+          if (base && sku) {
+            consumptionLines.forEach(cl => {
+              if (cl.sku !== sku) return;
+              const up = uploadMeta.get(cl.upload_id);
+              if (!up || up.date_from < base.activityFrom || up.date_to > auditDate) return;
+              const qty = Number(cl.ideal_qty || 0) * unitFactor(cl.unit, uom);
+              if (up.date_to < auditDate) soldBefore += qty;
+              else soldOnDate += qty;
+            });
+          }
+          soldBefore = Math.round(soldBefore * 10) / 10;
+          soldOnDate = Math.round(soldOnDate * 10) / 10;
+          const totalSold = Math.round((soldBefore + soldOnDate) * 10) / 10;
+          const expected = base
+            ? Math.round((base.qty + deliv + prepIn - prepOut - waste - totalSold) * 10) / 10
+            : null;
           return {
             itemId: id,
             name: String(it.name),
-            unit: String(it.uom || ''),
+            unit: uom,
             baselineQty: base ? base.qty : null,
             baselineDate: base ? base.date : null,
             deliveries: deliv,
+            prepIn,
+            prepOut,
             wastage: waste,
-            soldConsumption: 0,
+            dbSoldBeforeAuditDate: soldBefore,
+            dbSoldOnAuditDate: soldOnDate,
+            soldConsumption: totalSold,
             replacementAdj: 0,
             expectedQty: expected,
             actualQty: '',
           };
         });
 
-        setStockRows(rows);
-        if (rows.length > 0 && !repGivenId) setRepGivenId(rows[0].itemId);
-        setUnmappedSkus([]);
+        setBaseStockRows(rows);
+        setActualQtyMap({});
+        setSealedWeightsMap({});
+        setOpenGrossMap({});
+        if (rows.length > 0) setRepGivenId(prev => prev || rows[0].itemId);
       }
     } finally {
       setLoading(false);
     }
-  }, [supabase, selectedStore, auditDate, repGivenId]);
+  }, [supabase, selectedStore, auditDate, inventoryStartDate]);
 
   useEffect(() => {
     loadStoreBaseline();
@@ -725,13 +1431,17 @@ export default function LiveStoreAuditPage() {
     }
   };
 
-  // Recompute expected stock whenever uploadedItems or replacements change
-  useEffect(() => {
+  // Derive live stock rows & unmapped SKUs reactively from DB baseline + mid-day CSV + replacements + user inputs
+  const { stockRows, unmappedSkus } = useMemo(() => {
     const unmapped: Array<{ name: string; qty: number }> = [];
-    const consumptionByItem: Record<string, number> = {};
+    const uploadedConsumptionByItem: Record<string, number> = {};
 
     if (uploadedItems) {
       const isPancakes = selectedStore?.brand_id === PANCAKES_BRAND_ID;
+      const isBR = selectedStore?.brand_id === BR_BRAND_ID;
+      const sizeByName = new Map(brServingSizes.map(s => [s.name, s]));
+      const sizeById = new Map(brServingSizes.map(s => [s.id, s]));
+
       uploadedItems.items.forEach(sold => {
         if (isPancakes) {
           if ((sold.item_type || '').toLowerCase() === 'option') return;
@@ -739,14 +1449,14 @@ export default function LiveStoreAuditPage() {
           if (ignored) return;
           if (recipe) {
             recipe.ingredients.forEach(ing => {
-              const match = stockRows.find(
+              const match = baseStockRows.find(
                 r =>
                   (ing.item_id && r.itemId === ing.item_id) ||
                   r.name.trim().toLowerCase() === (ing.item_name || '').trim().toLowerCase()
               );
               if (match) {
-                consumptionByItem[match.itemId] =
-                  (consumptionByItem[match.itemId] || 0) + Number(ing.grams || 0) * sold.quantity_sold;
+                uploadedConsumptionByItem[match.itemId] =
+                  (uploadedConsumptionByItem[match.itemId] || 0) + Number(ing.grams || 0) * sold.quantity_sold;
               }
             });
             return;
@@ -760,40 +1470,103 @@ export default function LiveStoreAuditPage() {
           return;
         }
 
+        if (isBR) {
+          // 1. Check saved manual br_sales_map first
+          const sk = brSalesKey(sold.item_name, sold.variant || '');
+          const saved = brSalesMap[sk];
+          if (saved?.is_ignored) return;
+          if (saved) {
+            const flv = saved.item_id ? baseStockRows.find(r => r.itemId === saved.item_id) : undefined;
+            const sz = saved.size_id ? sizeById.get(saved.size_id) : undefined;
+            if (flv && sz) {
+              const eachG = flv.isGelato ? sz.grams_gelato : sz.grams_ice_cream;
+              uploadedConsumptionByItem[flv.itemId] =
+                (uploadedConsumptionByItem[flv.itemId] || 0) + sold.quantity_sold * eachG;
+              return;
+            }
+          }
+
+          // 2. Check non-bulk items (prepack, cakes, sticks, bakery, waffle toppings/pieces)
+          const nonBulkMatches =
+            brNonBulkBase.length > 0
+              ? matchRistaLineToNonBulk(
+                  {
+                    entry_date: auditDate,
+                    item_name: sold.item_name,
+                    variant: sold.variant,
+                    category: sold.category,
+                    quantity_sold: sold.quantity_sold,
+                  },
+                  brNonBulkBase
+                )
+              : [];
+
+          // 3. Auto-match bulk ice cream / roll cake flavour + serving size (mirrors SQL br_sales_lines)
+          const szName = brLineSize(`${sold.item_name} ${sold.variant || ''} ${sold.category || ''}`);
+          if (szName === 'SKIP') return;
+
+          const normText = brNorm2(`${sold.item_name} ${sold.variant || ''}`);
+          if (
+            szName === 'Waffle Scoop' &&
+            (normText.includes(' without ice ') || normText.includes(' no ice ') || normText.includes(' w o ice '))
+          ) {
+            return;
+          }
+          const wantRollCake = Boolean(szName && szName.includes('Roll Cake'));
+          let bestFlv: StockAuditRow | null = null;
+          let bestLen = 0;
+          for (const r of baseStockRows) {
+            if (Boolean(r.isRollCake) !== wantRollCake) continue;
+            for (const alias of r.ristaAliases || [brNorm2(r.name)]) {
+              if (alias.trim() && normText.includes(alias) && alias.length > bestLen) {
+                bestFlv = r;
+                bestLen = alias.length;
+              }
+            }
+          }
+          const sz = szName ? sizeByName.get(szName) : undefined;
+          if (bestFlv && sz) {
+            const eachG = bestFlv.isGelato ? sz.grams_gelato : sz.grams_ice_cream;
+            uploadedConsumptionByItem[bestFlv.itemId] =
+              (uploadedConsumptionByItem[bestFlv.itemId] || 0) + sold.quantity_sold * eachG;
+            return;
+          }
+
+          if (nonBulkMatches.length > 0) return;
+
+          // Skipped generic lines without flavour + size (e.g. water, cones, waffle without flavour)
+          if (!bestFlv && (!szName || szName === 'Waffle Scoop')) return;
+
+          if (sold.quantity_sold > 0) {
+            unmapped.push({
+              name: sold.variant ? `${sold.item_name} (${sold.variant})` : sold.item_name,
+              qty: sold.quantity_sold,
+            });
+          }
+          return;
+        }
+
         const waffleIngs = matchWaffleRecipe(sold.item_name, sold.variant);
         if (waffleIngs) {
           waffleIngs.forEach(ing => {
-            const match = stockRows.find(r =>
+            const match = baseStockRows.find(r =>
               r.name.trim().toLowerCase().includes(ing.itemNameMatch.toLowerCase())
             );
             if (match) {
-              consumptionByItem[match.itemId] =
-                (consumptionByItem[match.itemId] || 0) + ing.qtyPerUnit * sold.quantity_sold;
+              uploadedConsumptionByItem[match.itemId] =
+                (uploadedConsumptionByItem[match.itemId] || 0) + ing.qtyPerUnit * sold.quantity_sold;
             }
           });
           return;
         }
 
         const soldName = sold.item_name.trim().toLowerCase();
-        const match = stockRows.find(
+        const match = baseStockRows.find(
           r => r.name.trim().toLowerCase() === soldName || soldName.includes(r.name.trim().toLowerCase())
         );
         if (match) {
-          consumptionByItem[match.itemId] = (consumptionByItem[match.itemId] || 0) + sold.quantity_sold;
-        } else if (
-          brNonBulkBase.length > 0 &&
-          matchRistaLineToNonBulk(
-            {
-              entry_date: auditDate,
-              item_name: sold.item_name,
-              variant: sold.variant,
-              category: sold.category,
-              quantity_sold: sold.quantity_sold,
-            },
-            brNonBulkBase
-          ).length > 0
-        ) {
-          // Handled by liveNonBulkAuditRows
+          uploadedConsumptionByItem[match.itemId] =
+            (uploadedConsumptionByItem[match.itemId] || 0) + sold.quantity_sold;
         } else if (sold.quantity_sold > 0) {
           unmapped.push({ name: sold.item_name, qty: sold.quantity_sold });
         }
@@ -805,21 +1578,51 @@ export default function LiveStoreAuditPage() {
       repByItem[rep.givenItemId] = (repByItem[rep.givenItemId] || 0) + rep.givenQty;
     });
 
-    setStockRows(prev =>
-      prev.map(r => {
-        const sold = uploadedItems ? Math.round((consumptionByItem[r.itemId] || 0) * 10) / 10 : r.soldConsumption;
-        const rep = repByItem[r.itemId] || 0;
-        const expected =
-          r.baselineQty !== null
-            ? Math.round(
-                (r.baselineQty + r.deliveries + (r.prepIn || 0) - (r.prepOut || 0) - r.wastage - sold - rep) * 10
-              ) / 10
-            : null;
-        return { ...r, soldConsumption: sold, replacementAdj: rep, expectedQty: expected };
-      })
-    );
-    if (uploadedItems) setUnmappedSkus(unmapped);
-  }, [uploadedItems, replacements, pancakeRecipes, pancakeSalesMap]); // eslint-disable-line react-hooks/exhaustive-deps
+    const isBR = selectedStore?.brand_id === BR_BRAND_ID;
+    const derivedRows = baseStockRows.map(r => {
+      const auditDateSold = uploadedItems
+        ? (uploadedConsumptionByItem[r.itemId] || 0)
+        : r.dbSoldOnAuditDate;
+      const totalSold = Math.round((r.dbSoldBeforeAuditDate + auditDateSold) * 10) / 10;
+      const soldRounded = isBR ? Math.round(totalSold) : totalSold;
+      const rep = repByItem[r.itemId] || 0;
+      const rawExpected =
+        r.baselineQty !== null
+          ? r.baselineQty + r.deliveries + (r.prepIn || 0) - (r.prepOut || 0) - r.wastage - soldRounded - rep
+          : null;
+      const expected =
+        rawExpected !== null
+          ? isBR
+            ? Math.round(rawExpected)
+            : Math.round(rawExpected * 10) / 10
+          : null;
+      return {
+        ...r,
+        soldConsumption: soldRounded,
+        replacementAdj: rep,
+        expectedQty: expected,
+        actualQty: actualQtyMap[r.itemId] ?? r.actualQty,
+        actualSealedWeights: sealedWeightsMap[r.itemId] ?? r.actualSealedWeights,
+        actualOpenGross: openGrossMap[r.itemId] ?? r.actualOpenGross,
+      };
+    });
+
+    return { stockRows: derivedRows, unmappedSkus: unmapped };
+  }, [
+    baseStockRows,
+    uploadedItems,
+    replacements,
+    selectedStore,
+    pancakeRecipes,
+    pancakeSalesMap,
+    brServingSizes,
+    brSalesMap,
+    brNonBulkBase,
+    auditDate,
+    actualQtyMap,
+    sealedWeightsMap,
+    openGrossMap,
+  ]);
 
   const addReplacement = () => {
     if (!repReturned.trim() || !repGivenId) return;
@@ -975,8 +1778,8 @@ export default function LiveStoreAuditPage() {
       }
     }
     return brNonBulkRows.map(r => {
-      const midDay = midDaySoldByItem[r.id] || 0;
-      const expected = Math.max(0, Math.round((r.live_qty - midDay) * 100) / 100);
+      const auditDateSold = uploadedItems ? (midDaySoldByItem[r.id] || 0) : (brNonBulkOnAuditDateSold[r.id] || 0);
+      const expected = Math.max(0, Math.round((r.live_qty - auditDateSold) * 100) / 100);
       const rawAct = brNonBulkActual[r.id];
       const hasAct = rawAct !== undefined && rawAct.trim() !== '' && !isNaN(Number(rawAct));
       const actualNum = hasAct ? Number(rawAct) : null;
@@ -984,14 +1787,14 @@ export default function LiveStoreAuditPage() {
       const stockVal = computeNonBulkValue(qtyForVal, r.pack_size, r.tjuk_price, r.include_in_value);
       return {
         ...r,
-        midDaySold: midDay,
+        midDaySold: auditDateSold,
         expectedNow: expected,
         actualNum,
         variance: actualNum !== null ? Math.round((actualNum - expected) * 100) / 100 : null,
         stockVal,
       };
     });
-  }, [brNonBulkRows, brNonBulkBase, uploadedItems, auditDate, brNonBulkActual]);
+  }, [brNonBulkRows, brNonBulkBase, brNonBulkOnAuditDateSold, uploadedItems, auditDate, brNonBulkActual]);
 
   const filteredNonBulkAudit = useMemo(() => {
     const q = brNonBulkSearch.trim().toLowerCase();
@@ -1090,9 +1893,30 @@ export default function LiveStoreAuditPage() {
   }, [stockRows, stockSearch]);
 
   const copyAuditReport = () => {
-    const variances = stockRows
-      .filter(r => r.actualQty !== '' && r.expectedQty !== null && Number(r.actualQty) !== r.expectedQty)
-      .map(r => `- ${r.name}: Exp ${r.expectedQty}, Act ${r.actualQty} (Diff: ${Number(r.actualQty) - (r.expectedQty || 0)})`);
+    const isBR = selectedStore?.brand_id === BR_BRAND_ID;
+    const variances = isBR
+      ? stockRows
+          .map(r => {
+            if (r.isRollCake || r.expectedQty === null) return null;
+            const tare = r.tareGrams || EMPTY_BOX_GRAMS;
+            const sealedList = r.actualSealedWeights || [];
+            const hasActual = sealedList.some(w => w.trim() !== '') || (r.actualOpenGross || '').trim() !== '';
+            if (!hasActual) return null;
+            const sealedNet = sealedList.reduce((sum, raw) => {
+              const g = parseScaleGrossGrams(raw, true);
+              return sum + (g !== null && g > tare ? g - tare : 0);
+            }, 0);
+            const openGross = (r.actualOpenGross || '').trim() ? parseScaleGrossGrams(r.actualOpenGross || '', true) : null;
+            const openNet = openGross !== null && openGross > tare ? openGross - tare : 0;
+            const actNet = Math.round(sealedNet + openNet);
+            const diff = Math.round(actNet - r.expectedQty);
+            if (diff === 0) return null;
+            return `- ${r.name}: Exp ${r.expectedQty}g, Act ${actNet}g (Diff: ${diff > 0 ? '+' : ''}${diff}g)`;
+          })
+          .filter((x): x is string => Boolean(x))
+      : stockRows
+          .filter(r => r.actualQty !== '' && r.expectedQty !== null && Number(r.actualQty) !== r.expectedQty)
+          .map(r => `- ${r.name}: Exp ${r.expectedQty}, Act ${r.actualQty} (Diff: ${Number(r.actualQty) - (r.expectedQty || 0)})`);
 
     const nbVariances = liveNonBulkAuditRows
       .filter(r => r.variance !== null && r.variance !== 0)
@@ -1164,6 +1988,8 @@ export default function LiveStoreAuditPage() {
             value={selectedStoreId}
             onChange={e => {
               setSelectedStoreId(e.target.value);
+              setInventoryStartDate('');
+              setAutoStartDate(null);
               setUploadedSummary(null);
               setUploadedItems(null);
               setUploadWarning(null);
@@ -1178,12 +2004,36 @@ export default function LiveStoreAuditPage() {
             ))}
           </select>
 
-          <input
-            type="date"
-            value={auditDate}
-            onChange={e => setAuditDate(e.target.value)}
-            style={{ ...inputStyle, padding: '8px 12px', borderRadius: '8px', fontSize: '14px' }}
-          />
+          <label style={{ display: 'flex', alignItems: 'center', gap: '6px', fontSize: '12px', color: 'var(--text-secondary)' }}>
+            <span>Start Inv:</span>
+            <input
+              type="date"
+              value={inventoryStartDate || autoStartDate || ''}
+              max={auditDate}
+              onChange={e => setInventoryStartDate(e.target.value)}
+              title="Start inventory date from which Expected Now is derived (defaults to store's earliest inventory count)"
+              style={{ ...inputStyle, padding: '8px 10px', borderRadius: '8px', fontSize: '14px' }}
+            />
+            {inventoryStartDate && autoStartDate && inventoryStartDate !== autoStartDate && (
+              <button
+                type="button"
+                onClick={() => setInventoryStartDate('')}
+                style={{ padding: '4px 8px', borderRadius: '6px', background: 'rgba(255, 255, 255, 0.08)', color: 'var(--text-secondary)', border: '1px solid var(--border-color)', cursor: 'pointer', fontSize: '11px' }}
+              >
+                Auto
+              </button>
+            )}
+          </label>
+
+          <label style={{ display: 'flex', alignItems: 'center', gap: '6px', fontSize: '12px', color: 'var(--text-secondary)' }}>
+            <span>Audit Date:</span>
+            <input
+              type="date"
+              value={auditDate}
+              onChange={e => setAuditDate(e.target.value)}
+              style={{ ...inputStyle, padding: '8px 10px', borderRadius: '8px', fontSize: '14px' }}
+            />
+          </label>
 
           <button
             onClick={loadStoreBaseline}
@@ -1357,10 +2207,10 @@ export default function LiveStoreAuditPage() {
             </h2>
             <div style={{ fontSize: '12px', color: 'var(--text-secondary)', marginTop: '2px' }}>
               {selectedStore?.brand_id === BR_BRAND_ID
-                ? `Weigh inside-freezer sealed bulks (machine weight with ${EMPTY_BOX_GRAMS}g box) and open display bulk. Auto-deducts ${EMPTY_BOX_GRAMS}g per box.`
+                ? `Expected = Start Inv${autoStartDate || inventoryStartDate ? ` (from ${inventoryStartDate || autoStartDate})` : ''} + Deliv − Waste − Sold. Weigh sealed bulks (${EMPTY_BOX_GRAMS}g box) and open display bulk.`
                 : selectedStore?.brand_id === PANCAKES_BRAND_ID
-                  ? 'Tracks daily weighed stock (spreads, syrups, toppings, dairy & batters). Expected = Prev Close + Deliv + Prep − Waste − Sold − Replacements.'
-                  : 'Shows sellable items only (disposables like cups, napkins, spoons excluded). Expected = Last Count + Deliv − Waste − Sold − Replacements.'}
+                  ? `Expected = Start Inv${autoStartDate || inventoryStartDate ? ` (from ${inventoryStartDate || autoStartDate})` : ''} + Deliv + Prep − Waste − Sold − Replacements.`
+                  : `Expected = Start Inv${autoStartDate || inventoryStartDate ? ` (from ${inventoryStartDate || autoStartDate})` : ''} + Deliv + Prep − Waste − Sold − Replacements (disposables excluded).`}
             </div>
           </div>
 
@@ -1422,7 +2272,7 @@ export default function LiveStoreAuditPage() {
               <thead>
                 <tr style={{ borderBottom: '2px solid var(--border-color)', textAlign: 'left', color: 'var(--text-secondary)' }}>
                   <th style={{ padding: '8px' }}>Flavour</th>
-                  <th style={{ padding: '8px' }}>Opening / Base</th>
+                  <th style={{ padding: '8px' }}>Start Inv</th>
                   <th style={{ padding: '8px' }}>+Deliv / −Waste / −Sold</th>
                   <th style={{ padding: '8px', background: 'rgba(59, 130, 246, 0.14)', color: '#93c5fd' }}>Expected Total &amp; Open Scale</th>
                   <th style={{ padding: '8px' }}>Inside Freezer Bulks (Scale g)</th>
@@ -1500,14 +2350,11 @@ export default function LiveStoreAuditPage() {
                                     value={w}
                                     onChange={e => {
                                       const val = e.target.value.replace(/[^0-9.]/g, '');
-                                      setStockRows(prev =>
-                                        prev.map(item => {
-                                          if (item.itemId !== r.itemId) return item;
-                                          const next = [...(item.actualSealedWeights || [])];
-                                          next[idx] = val;
-                                          return { ...item, actualSealedWeights: next };
-                                        })
-                                      );
+                                      setSealedWeightsMap(prev => {
+                                        const cur = [...(prev[r.itemId] ?? r.actualSealedWeights ?? [])];
+                                        cur[idx] = val;
+                                        return { ...prev, [r.itemId]: cur };
+                                      });
                                     }}
                                     style={{ ...inputStyle, width: '68px', padding: '3px 5px', borderRadius: '5px', fontSize: '12px' }}
                                   />
@@ -1515,14 +2362,11 @@ export default function LiveStoreAuditPage() {
                                     type="button"
                                     title="Remove box"
                                     onClick={() => {
-                                      setStockRows(prev =>
-                                        prev.map(item => {
-                                          if (item.itemId !== r.itemId) return item;
-                                          const next = [...(item.actualSealedWeights || [])];
-                                          next.splice(idx, 1);
-                                          return { ...item, actualSealedWeights: next };
-                                        })
-                                      );
+                                      setSealedWeightsMap(prev => {
+                                        const cur = [...(prev[r.itemId] ?? r.actualSealedWeights ?? [])];
+                                        cur.splice(idx, 1);
+                                        return { ...prev, [r.itemId]: cur };
+                                      });
                                     }}
                                     style={{ background: 'transparent', border: 'none', color: '#f87171', cursor: 'pointer', fontSize: '12px', padding: '0 2px' }}
                                   >
@@ -1533,13 +2377,11 @@ export default function LiveStoreAuditPage() {
                               <button
                                 type="button"
                                 onClick={() => {
-                                  setStockRows(prev =>
-                                    prev.map(item =>
-                                      item.itemId === r.itemId
-                                        ? { ...item, actualSealedWeights: [...(item.actualSealedWeights || []), ''] }
-                                        : item
-                                    )
-                                  );
+                                  setSealedWeightsMap(prev => {
+                                    const cur = [...(prev[r.itemId] ?? r.actualSealedWeights ?? [])];
+                                    cur.push('');
+                                    return { ...prev, [r.itemId]: cur };
+                                  });
                                 }}
                                 style={{ padding: '2px 7px', borderRadius: '5px', border: '1px solid rgba(59, 130, 246, 0.45)', background: 'rgba(59, 130, 246, 0.16)', color: '#93c5fd', fontSize: '11px', fontWeight: 600, cursor: 'pointer' }}
                               >
@@ -1562,11 +2404,7 @@ export default function LiveStoreAuditPage() {
                           value={r.actualOpenGross || ''}
                           onChange={e => {
                             const val = e.target.value.replace(/[^0-9.]/g, '');
-                            setStockRows(prev =>
-                              prev.map(item =>
-                                item.itemId === r.itemId ? { ...item, actualOpenGross: val } : item
-                              )
-                            );
+                            setOpenGrossMap(prev => ({ ...prev, [r.itemId]: val }));
                           }}
                           style={{ ...inputStyle, width: '78px', padding: '4px 6px', fontSize: '12px' }}
                         />
@@ -1599,9 +2437,9 @@ export default function LiveStoreAuditPage() {
             <thead>
               <tr style={{ borderBottom: '2px solid var(--border-color)', textAlign: 'left', color: 'var(--text-secondary)' }}>
                 <th style={{ padding: '8px' }}>Item</th>
-                <th style={{ padding: '8px' }}>{selectedStore?.brand_id === PANCAKES_BRAND_ID ? 'Opening (Prev Close)' : 'Last Count'}</th>
+                <th style={{ padding: '8px' }}>Start Inv</th>
                 <th style={{ padding: '8px' }}>+ Deliv</th>
-                {selectedStore?.brand_id === PANCAKES_BRAND_ID && <th style={{ padding: '8px' }}>Prep (+/−)</th>}
+                {(selectedStore?.brand_id === PANCAKES_BRAND_ID || stockRows.some(r => (r.prepIn || 0) > 0 || (r.prepOut || 0) > 0)) && <th style={{ padding: '8px' }}>Prep (+/−)</th>}
                 <th style={{ padding: '8px' }}>− Waste</th>
                 <th style={{ padding: '8px' }}>− Sold</th>
                 <th style={{ padding: '8px' }}>− Repl</th>
@@ -1631,14 +2469,17 @@ export default function LiveStoreAuditPage() {
                     <td style={{ padding: '8px', color: 'var(--text-primary)' }}>
                       {r.baselineQty !== null ? (
                         <>
-                          <strong>{r.baselineQty}</strong> <span style={{ fontSize: '11px', color: 'var(--text-secondary)' }}>({r.baselineDate})</span>
+                          <strong>{r.baselineQty}</strong>{' '}
+                          <span style={{ fontSize: '11px', color: 'var(--text-secondary)' }}>
+                            ({r.baselineSession ? `${r.baselineSession} ` : ''}{r.baselineDate})
+                          </span>
                         </>
                       ) : (
                         '—'
                       )}
                     </td>
                     <td style={{ padding: '8px', color: '#34d399' }}>{r.deliveries > 0 ? `+${r.deliveries}` : '0'}</td>
-                    {selectedStore?.brand_id === PANCAKES_BRAND_ID && (
+                    {(selectedStore?.brand_id === PANCAKES_BRAND_ID || stockRows.some(row => (row.prepIn || 0) > 0 || (row.prepOut || 0) > 0)) && (
                       <td style={{ padding: '8px', fontSize: '12px', whiteSpace: 'nowrap' }}>
                         {(r.prepIn || 0) > 0 && <div style={{ color: '#34d399' }}>+{r.prepIn}</div>}
                         {(r.prepOut || 0) > 0 && <div style={{ color: '#fbbf24' }}>−{r.prepOut}</div>}
@@ -1658,11 +2499,7 @@ export default function LiveStoreAuditPage() {
                         value={r.actualQty}
                         onChange={e => {
                           const val = e.target.value;
-                          setStockRows(prev =>
-                            prev.map(item =>
-                              item.itemId === r.itemId ? { ...item, actualQty: val } : item
-                            )
-                          );
+                          setActualQtyMap(prev => ({ ...prev, [r.itemId]: val }));
                         }}
                         style={{ ...inputStyle, width: '80px', padding: '4px 6px' }}
                       />
@@ -1675,7 +2512,7 @@ export default function LiveStoreAuditPage() {
               })}
               {filteredStock.length === 0 && (
                 <tr>
-                  <td colSpan={selectedStore?.brand_id === PANCAKES_BRAND_ID ? 10 : 9} style={{ padding: '20px', textAlign: 'center', color: 'var(--text-secondary)' }}>
+                  <td colSpan={selectedStore?.brand_id === PANCAKES_BRAND_ID || stockRows.some(row => (row.prepIn || 0) > 0 || (row.prepOut || 0) > 0) ? 10 : 9} style={{ padding: '20px', textAlign: 'center', color: 'var(--text-secondary)' }}>
                     No sellable stock items found for this store.
                   </td>
                 </tr>
