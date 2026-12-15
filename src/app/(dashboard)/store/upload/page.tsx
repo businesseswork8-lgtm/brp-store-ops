@@ -9,6 +9,7 @@ import {
   ParsedWeeklyDiscountReport,
   getDefaultTargetWeek,
   formatWeekDate,
+  findMissingDiscountPosDays,
 } from '@/lib/services/discount-parser';
 import { parseConsumption, ParsedConsumption } from '@/lib/stock/rista-consumption';
 import { isMonthEndAudit, parseMonthEndAudit, AuditLine } from '@/lib/stock/audit-files';
@@ -56,6 +57,10 @@ export default function UploadPage() {
   const [usage, setUsage] = useState<Usage | null>(null);
   const [audit, setAudit] = useState<MonthEnd | null>(null);
   const [discountReport, setDiscountReport] = useState<WeeklyDiscount | null>(null);
+  const [discountWeekPosCheck, setDiscountWeekPosCheck] = useState<{
+    key: string;
+    byDate: Record<string, number> | null;
+  } | null>(null);
 
   // Target date selection state (defaults to active shift operating date)
   const [itemsDate, setItemsDate] = useState(activeShiftDate);
@@ -83,6 +88,44 @@ export default function UploadPage() {
     }
     prevStoreIdRef.current = store.id;
   }, [store?.id]);
+
+  const discountWeekKey =
+    store?.id && discountReport?.isSingleMonSunWeek && discountReport.weekStart && discountReport.weekEnd
+      ? `${store.id}|${discountReport.weekStart}|${discountReport.weekEnd}`
+      : null;
+
+  // Fetch POS daily discounts for the staged weekly discount report's Mon-Sun week to catch partial exports
+  useEffect(() => {
+    if (!discountWeekKey || !store?.id || !discountReport?.weekStart || !discountReport?.weekEnd) {
+      return;
+    }
+    let cancelled = false;
+    supabase
+      .from('daily_sales_summary')
+      .select('entry_date, total_discount')
+      .eq('store_id', store.id)
+      .gte('entry_date', discountReport.weekStart)
+      .lte('entry_date', discountReport.weekEnd)
+      .then(({ data, error }) => {
+        if (cancelled) return;
+        if (error || !data) {
+          setDiscountWeekPosCheck({ key: discountWeekKey, byDate: null });
+        } else {
+          const map: Record<string, number> = {};
+          for (const row of data as Array<{ entry_date: string; total_discount: number | null }>) {
+            map[row.entry_date] = Number(row.total_discount || 0);
+          }
+          setDiscountWeekPosCheck({ key: discountWeekKey, byDate: map });
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [supabase, discountWeekKey, store?.id, discountReport?.weekStart, discountReport?.weekEnd]);
+
+  const discountWeekCheckLoading = Boolean(discountWeekKey && discountWeekPosCheck?.key !== discountWeekKey);
+  const discountWeekPosByDate =
+    discountWeekKey && discountWeekPosCheck?.key === discountWeekKey ? discountWeekPosCheck.byDate : null;
 
   const summary = files.find(f => f.kind === 'summary');
   const items = files.find(f => f.kind === 'items');
@@ -201,10 +244,27 @@ export default function UploadPage() {
         problems.push(
           `Wrong date range in "${discountReport.fileName}" (${formatWeekDate(discountReport.minDate)} to ${formatWeekDate(discountReport.maxDate)}). Weekly discount breakup must be for a single Monday–Sunday week. Please export Rista "Discounts By Transaction" for ${formatWeekDate(expectedWeek.weekStart)} to ${formatWeekDate(expectedWeek.weekEnd)}.`
         );
-      } else if (!isEditor && discountReport.weekStart !== expectedWeek.weekStart) {
-        problems.push(
-          `Wrong week in "${discountReport.fileName}" (${formatWeekDate(discountReport.weekStart)} to ${formatWeekDate(discountReport.weekEnd)}). Please upload the report for ${formatWeekDate(expectedWeek.weekStart)} to ${formatWeekDate(expectedWeek.weekEnd)} (Monday to Sunday).`
-        );
+      } else {
+        if (!isEditor && discountReport.weekStart !== expectedWeek.weekStart) {
+          problems.push(
+            `Wrong week in "${discountReport.fileName}" (${formatWeekDate(discountReport.weekStart)} to ${formatWeekDate(discountReport.weekEnd)}). Please upload the report for ${formatWeekDate(expectedWeek.weekStart)} to ${formatWeekDate(expectedWeek.weekEnd)} (Monday to Sunday).`
+          );
+        }
+
+        const missingPosDays = findMissingDiscountPosDays(discountReport, discountWeekPosByDate);
+
+        if (missingPosDays.length > 0) {
+          const missingSummary = missingPosDays
+            .map(m => `${formatShortDate(m.date)} (${inr(m.posAmount)})`)
+            .join(', ');
+          problems.push(
+            `Incomplete weekly discount file "${discountReport.fileName}" — it only covers ${discountReport.distinctDates.map(formatShortDate).join(', ')} (${discountReport.distinctDates.length}/7 days) and is missing ${missingPosDays.length} day(s) with POS discounts: ${missingSummary}. In Rista, set the Date Range to Monday ${formatWeekDate(discountReport.weekStart)} – Sunday ${formatWeekDate(discountReport.weekEnd)} before exporting.`
+          );
+        } else if (discountReport.distinctDates.length <= 1) {
+          problems.push(
+            `"${discountReport.fileName}" only contains 1 day (${formatWeekDate(discountReport.distinctDates[0])}). Weekly discount breakup must cover the full Monday–Sunday week (${formatWeekDate(discountReport.weekStart)} to ${formatWeekDate(discountReport.weekEnd)}). In Rista, change the date filter to Monday–Sunday before exporting.`
+          );
+        }
       }
     }
   }
@@ -221,6 +281,7 @@ export default function UploadPage() {
     store &&
     (files.length > 0 || usage || audit || discountReport) &&
     (effectiveDate || isMultiDaySummary || audit || discountReport) &&
+    !discountWeekCheckLoading &&
     problems.length === 0
   );
 
@@ -815,6 +876,10 @@ export default function UploadPage() {
             <>
               <h3 className={styles.sectionTitle}>🏷️ Weekly Discount Breakup ({discountReport.weekStart && discountReport.weekEnd ? `${formatShortDate(discountReport.weekStart)} – ${formatShortDate(discountReport.weekEnd)}` : 'Invalid Date Range'})</h3>
               <div className={styles.factGrid}>
+                <div className={styles.factBox}>
+                  <span className={styles.factLabel}>Days in File</span>
+                  <strong className={styles.factValue}>{discountReport.distinctDates.length}/7 days</strong>
+                </div>
                 <div className={styles.factBox}>
                   <span className={styles.factLabel}>Total Discount</span>
                   <strong className={styles.factValue}>{inr(discountReport.total_discount)}</strong>

@@ -129,6 +129,21 @@ export function formatWeekDate(ymd: string): string {
   }
 }
 
+/**
+ * Returns dates in `posByDate` that had POS discounts (> ₹5) but are missing
+ * (₹0) in the parsed weekly discount report.
+ */
+export function findMissingDiscountPosDays(
+  report: Pick<ParsedWeeklyDiscountReport, 'daily_totals'>,
+  posByDate: Record<string, number> | null | undefined
+): Array<{ date: string; posAmount: number }> {
+  if (!posByDate) return [];
+  return Object.entries(posByDate)
+    .filter(([date, posAmount]) => posAmount > 5 && (report.daily_totals[date]?.total || 0) === 0)
+    .map(([date, posAmount]) => ({ date, posAmount }))
+    .sort((a, b) => (a.date < b.date ? -1 : a.date > b.date ? 1 : 0));
+}
+
 /** Detects a Rista "Discounts By Transaction" CSV/Excel export. */
 export function isDiscountReportFile(fileName: string, headText: string): boolean {
   if (/discounts?\s*by\s*transaction/i.test(fileName.replace(/_/g, ' '))) return true;
@@ -209,6 +224,7 @@ export function classifyDiscountRow(row: {
   // 4. Vouchers & Loyalty (Reelo, Xeno, voucher codes like FRC..., FHS..., FSC...)
   if (
     provLower === 'xeno' ||
+    provLower === 'reelo' ||
     codeLower.includes('reelo') ||
     codeLower.includes('voucher') ||
     /^f[a-z]{2}[a-z0-9]{6,}$/i.test(code)
