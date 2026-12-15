@@ -5,6 +5,7 @@ import Link from 'next/link';
 import { StockTabs } from '@/components/store/StockTabs';
 import { useActiveStore } from '@/lib/hooks/useActiveStore';
 import { grams, isBRStore } from '@/lib/br';
+import { formatQty, isPancakesStore } from '@/lib/pancakes';
 import { istDate } from '@/lib/dates';
 import { displayUnit, fromDisplay, toDisplay } from '@/lib/stock/units';
 import { fetchStoreStaff } from '@/lib/staff';
@@ -132,6 +133,9 @@ export default function WastageLogPage() {
         quantityInBaseUnits = form.quantity_wasted.includes('.') && rawNum > 0 && rawNum <= 3
           ? Math.round(rawNum * 1000)
           : Math.round(rawNum);
+      } else if (isPancakesStore(store)) {
+        // 99 Pancakes staff weigh and log wastage directly in base units (g / ml / pcs), matching Closing Stock Weigh
+        quantityInBaseUnits = Math.round(rawNum * 100) / 100;
       } else if (selected) {
         quantityInBaseUnits = fromDisplay(rawNum, selected.rista_unit, selected.uom);
       }
@@ -180,11 +184,14 @@ export default function WastageLogPage() {
 
   const selectedItem = items.find(i => i.id === form.item_id);
   const brStore = isBRStore(store);
+  const pancakesStore = isPancakesStore(store);
   const inputUnitLabel = !selectedItem
     ? ''
     : brStore
       ? 'grams, or kg e.g. 0.45'
-      : displayUnit(selectedItem.rista_unit, selectedItem.uom);
+      : pancakesStore
+        ? (selectedItem.uom === 'ml' ? 'ml' : selectedItem.uom === 'pieces' ? 'pcs' : 'grams')
+        : displayUnit(selectedItem.rista_unit, selectedItem.uom);
 
   return (
     <div className={styles.container}>
@@ -287,7 +294,9 @@ export default function WastageLogPage() {
                   <td>
                     {brStore
                       ? grams(entry.quantity_wasted)
-                      : `${toDisplay(Number(entry.quantity_wasted), entry.items?.rista_unit || null, entry.items?.uom || 'grams')} ${displayUnit(entry.items?.rista_unit || null, entry.items?.uom || 'grams')}`}
+                      : pancakesStore
+                        ? formatQty(entry.quantity_wasted, entry.items?.uom || 'grams')
+                        : `${toDisplay(Number(entry.quantity_wasted), entry.items?.rista_unit || null, entry.items?.uom || 'grams')} ${displayUnit(entry.items?.rista_unit || null, entry.items?.uom || 'grams')}`}
                   </td>
                   <td>
                     {WASTAGE_REASONS.find(r => r.value === entry.reason)?.label || entry.reason}

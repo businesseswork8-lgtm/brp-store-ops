@@ -34,7 +34,7 @@ const TABS: { id: Tab; label: string }[] = [
   { id: 'matching', label: '🔗 Rista sales matching' },
 ];
 
-const PRODUCT_TYPES = ['Pancake', 'Waffle', 'French Crepe', 'Milkshake', 'Sundae', 'Add-On', 'Other'];
+const PRODUCT_TYPES = ['Pancake', 'Gourmet Pancake', 'Waffle', 'Pocket Waffle', 'Waffle Cake', 'French Crepe', 'Milkshake', 'Sundae', 'Add-On', 'Other'];
 
 export function PancakesSetup({ initialTab }: { initialTab?: Tab }) {
   const [supabase] = useState(() => createClient());
@@ -375,7 +375,7 @@ export function PancakesSetup({ initialTab }: { initialTab?: Tab }) {
             <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(260px, 1fr))', gap: '0.85rem' }}>
               {prepRecipes.map(r => {
                 const isUnset =
-                  (r.output_item_id ? r.output_grams_per_unit <= 0 : false) ||
+                  ((r.output_item_id || r.code.endsWith('_batter')) ? r.output_grams_per_unit <= 0 : false) ||
                   r.ingredients.every(ing => Number(ing.grams_per_unit) <= 0);
                 return (
                   <div
@@ -392,7 +392,7 @@ export function PancakesSetup({ initialTab }: { initialTab?: Tab }) {
                       {isUnset && <span style={{ fontSize: '0.75rem', color: 'var(--warning)', fontWeight: 600 }}>⏳ Not set yet</span>}
                     </div>
 
-                    {r.output_item_id && (
+                    {(r.output_item_id || r.code.endsWith('_batter')) && (
                       <label className={styles.field} style={{ marginBottom: '0.45rem' }}>
                         Standard batch yield (g batter)
                         <input

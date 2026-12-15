@@ -152,7 +152,7 @@ export function PancakesCount() {
     const pDone = new Set<string>();
     (prepRows || []).forEach(p => {
       const rec = recipeList.find(r => r.code === p.recipe_code);
-      if (rec && rec.output_item_id && rec.output_grams_per_unit > 0) {
+      if (rec && (rec.output_item_id || rec.code.endsWith('_batter')) && rec.output_grams_per_unit > 0) {
         pInputs[p.recipe_code] = String(Math.round(Number(p.quantity) * rec.output_grams_per_unit));
       } else {
         pInputs[p.recipe_code] = String(Number(p.quantity));
@@ -291,13 +291,14 @@ export function PancakesCount() {
       return;
     }
 
-    if (recipe.output_item_id && recipe.output_grams_per_unit <= 0) {
+    const isBatter = Boolean(recipe.output_item_id || recipe.code.endsWith('_batter'));
+    if (isBatter && recipe.output_grams_per_unit <= 0) {
       showToast(`Set ${recipe.name} recipe grams in Setup → Recipes & Grammage first`, 'error');
       return;
     }
 
     const storedQty =
-      recipe.output_item_id && recipe.output_grams_per_unit > 0
+      isBatter && recipe.output_grams_per_unit > 0
         ? Number((inputNum / recipe.output_grams_per_unit).toFixed(4))
         : inputNum;
 
@@ -349,7 +350,7 @@ export function PancakesCount() {
   if (!store) return <div className={styles.container}>No store is assigned to this login.</div>;
 
   const nutellaRecipes = recipes.filter(r => r.code.startsWith('nutella_'));
-  const batterRecipes = recipes.filter(r => r.code === 'waffle_batter' || r.code === 'pancake_batter');
+  const batterRecipes = recipes.filter(r => r.code === 'waffle_batter' || r.code === 'pancake_batter' || r.code === 'dark_batter');
 
   const shown = items.filter(i => !search.trim() || i.name.toLowerCase().includes(search.trim().toLowerCase()));
   const categories = Array.from(new Set(shown.map(i => i.item_categories?.name || 'Other')));

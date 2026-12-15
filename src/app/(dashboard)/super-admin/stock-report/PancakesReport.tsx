@@ -192,7 +192,7 @@ export function PancakesReport() {
                     <td>{formatQty(r.used, r.uom)}</td>
                     <td>{r.sold ? formatQty(r.sold, r.uom) : '—'}</td>
                     <td>{r.wasted ? formatQty(r.wasted, r.uom) : '—'}</td>
-                    <td style={{ fontWeight: 700, color: r.gap !== null && r.gap > r.allowance ? 'var(--danger)' : r.gap !== null && r.gap < -50 ? 'var(--warning)' : undefined }}>
+                    <td style={{ fontWeight: 700, color: r.gap !== null && r.gap > r.allowance ? 'var(--danger)' : r.gap !== null && r.gap < -Math.max(r.allowance, 50) ? 'var(--warning)' : undefined }}>
                       {signedQty(r.gap, r.uom)}
                     </td>
                     <td style={{ fontSize: '0.82rem', color: 'var(--text-secondary)' }}>
